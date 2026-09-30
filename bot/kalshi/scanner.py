@@ -53,7 +53,7 @@ def price_tick_at(market: dict, price: float) -> float:
       · `tapered_deci_cent` → step 0.001 below 0.10 AND above 0.90, but **0.01 in between**
                               (elections/politics: SENATEIA, SENATETX, CONTROLH/S, KXPRESNOMR).
 
-    Fallback 0.01, and NEVER 0/None — a zero tick divides-by-zero in kalshi_tick_floor."""
+    Fallback 0.01, and NEVER 0/None — a zero tick divides-by-zero in a tick floor."""
     ranges = market.get("price_ranges") or []
     for rg in ranges:
         try:
@@ -71,7 +71,7 @@ def _parse_price_tick(market: dict) -> float:
     ⚠️ This read `price_ranges[0].step` and asserted "every binary market is `linear_cent` today".
     That is FALSE as of 2026-07-19: on a `tapered_deci_cent` market `price_ranges[0]` is the
     **0.00–0.10 tail**, so it returned **0.001** for a market whose tick at any tradeable price is
-    **0.01**. Consequence, had one ever reached the fire path: `kalshi_tick_floor` would floor onto a
+    **0.01**. Consequence, had one ever reached the fire path: the tick floor would floor onto a
     0.001 grid and Kalshi rejects an off-tick price with HTTP 400 — the order simply never rests.
 
     LATENT, never live — but state the evidence precisely, because it is thinner than it looks. What

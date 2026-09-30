@@ -12,8 +12,8 @@ Real-time Kalshi price cache via WebSocket. Two sources (KALSHI_PRICE_SOURCE):
 Either way the cache exposes the same fields, so detection/unwind are agnostic:
   yes_bid, yes_ask, no_bid, no_ask — exact Decimal in [0, 1] INTERNALLY.
   no_bid = 1 - yes_ask, no_ask = 1 - yes_bid (complementary market identity).
-  TWO SPELLINGS OF EACH GETTER (Phase D step 2): `*_d` returns the exact Decimal (read by
-  `bot/kalshi/maker.py`); `get_best_bid`/`get_best_ask`/`get_depth`/`fillable_qty` DELEGATE
+  TWO SPELLINGS OF EACH GETTER (Phase D step 2): `*_d` returns the exact Decimal;
+  `get_best_bid`/`get_best_ask`/`get_depth` DELEGATE
   through them and float the result. One derivation path, two return types.
 """
 from __future__ import annotations
@@ -205,11 +205,6 @@ class KalshiOrderBookCache:
         """
         self._trade_observer = callback
 
-    @property
-    def trade_observer_errors(self) -> dict[str, int]:
-        """Fault → count for the trade observer. Cumulative; never reset on read."""
-        return dict(self._trade_observer_errors)
-
     def _notify_trade(self, event: dict) -> None:
         """Deliver one trade event, swallowing and counting any observer failure."""
         cb = self._trade_observer
@@ -257,19 +252,6 @@ class KalshiOrderBookCache:
         is safe here as it would not be for a price."""
         qty = self.get_depth_d(ticker, side)
         return None if qty is None else float(qty)
-
-    def fillable_qty(self, ticker: str, side: str, limit_price: float) -> Optional[float]:
-        """Contracts of `side` buyable at price <= limit_price from the maintained book (orderbook
-        mode), or None if no book exists (ticker mode → caller skips the gate). Buying a side lifts
-        the OPPOSING side's resting bids: a yes bid at p is a NO offer at (1-p), takeable for a NO buy
-        when (1-p) <= limit. Depth AT OUR LIMIT, so it catches a best offer that moved above us."""
-        book = self._books.get(ticker)
-        if not book:
-            return None
-        opp = book.get("yes" if side == "no" else "no", {})
-        # Exact threshold (Phase 2): a level priced exactly AT our limit must count as fillable.
-        threshold = _ONE - from_float(limit_price)
-        return float(sum((qty for px, qty in opp.items() if px >= threshold), _ZERO))
 
     def get_best_ask_d(self, ticker: str, side: str = "yes") -> Optional[Decimal]:
         """Best ask for the given side ("yes" or "no") as the EXACT cached Decimal, or None."""
@@ -641,26 +623,6 @@ class KalshiOrderBookCache:
             await ws.send(json.dumps({"id": 1, "cmd": "subscribe",
                                       "params": {"channels": ["ticker"]}}))
             log.info("Kalshi WS: subscribed to ticker channel")
-
-    def divergent_from_rest(
-        self, rest_map: dict[str, tuple[float, float]], tol: float
-    ) -> list[tuple[str, float, float]]:
-        """Tickers whose WS-maintained best yes-bid disagrees with the REST book by more than `tol` —
-        a sign the delta stream left a stale level behind. Returns (ticker, ws_yes_bid, rest_yes_bid)
-        per offender; orderbook mode only, and the caller resnapshots when non-empty."""
-        if not self._orderbook_mode:
-            return []
-        out: list[tuple[str, float, float]] = []
-        for ticker, (rest_yes_bid, _rest_yes_ask) in rest_map.items():
-            data = self._prices.get(ticker)
-            if data is None:
-                continue
-            # data.yes_bid is Decimal, rest_yes_bid a float from the REST scanner. ⚠️ `>=`, not `>`:
-            # the caller GATES a resnapshot on this, and at exact tolerance flagging is the cheap,
-            # safe direction.
-            if abs(data.yes_bid - from_float(rest_yes_bid)) >= from_float(tol):
-                out.append((ticker, float(data.yes_bid), rest_yes_bid))
-        return out
 
     async def resnapshot(self) -> bool:
         """Force a fresh orderbook snapshot for all book tickers (re-subscribe), flushing stale levels

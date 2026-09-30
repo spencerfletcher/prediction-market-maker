@@ -76,7 +76,7 @@ def _v2_order_params(side: str, action: str, price_dollars: str | float) -> tupl
     the YES price. This is the 1-x footgun that once stranded every NO leg under V1 — pinned by
     tests/test_kalshi_v2_orders.py against the exchange's own fill record.
 
-    TICK SAFETY: callers tick-floor in the SIDE'S OWN space (kalshi_tick_floor) BEFORE calling, and
+    TICK SAFETY: callers tick-floor in the SIDE'S OWN space BEFORE calling, and
     1 − (multiple of 0.01) is still a multiple of 0.01, so complementing AFTER that floor is exact
     and preserves the economic bound (pay ≤ limit). Do NOT reorder: complementing before the floor
     inverts the rounding direction (flooring 1−n makes us pay MORE for NO, not less).
@@ -291,17 +291,6 @@ def kalshi_fee_paid(resp) -> float | None:
     return fee_pc * fill
 
 
-def kalshi_filled_qty(resp) -> float:
-    """Contracts actually filled on a Kalshi order, else 0. Handles both response shapes.
-
-    With IOC a thin book partial-fills (fill < count, remainder canceled). Read the REAL fill so
-    the paired Poly leg is sized to it instead of assuming all-or-nothing (a stated safety
-    invariant: size the second leg from the ACTUAL fill of the first).
-    """
-    fill, _ = _order_counts(resp)
-    return fill if fill is not None else 0.0
-
-
 class KalshiClient:
     def __init__(self) -> None:
         is_prod = config.KALSHI_ENV == "prod"
@@ -480,7 +469,7 @@ class KalshiClient:
         """Return raw Kalshi market dicts (incl. floor_strike/cap_strike) across series.
 
         Reuses get_events but returns the unparsed market dicts so callers can
-        read strike fields for scope-boundary checks (e.g. validate_macro_pairs).
+        read strike fields for scope-boundary checks.
         """
         out: list[dict] = []
         for series in series_tickers:
@@ -539,7 +528,7 @@ class KalshiClient:
 
         Returns the raw V2 response — FLAT: {order_id, fill_count, remaining_count,
         average_fill_price, average_fee_paid, ts_ms}. NOTE there is **no `status`** and no `order`
-        envelope; use kalshi_filled_qty / kalshi_order_filled, never resp["order"].
+        envelope; use kalshi_order_filled, never resp["order"].
         """
         if config.DRY_RUN:
             log.info(

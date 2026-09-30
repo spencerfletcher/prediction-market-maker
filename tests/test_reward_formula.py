@@ -170,3 +170,41 @@ class TestTheTargetSizeWALK:
         # (28-significant-digit division, so equality is to the Decimal context's last place.)
         assert abs(sum(shares, Decimal(0)) - Decimal(1)) < Decimal("1e-27")
         assert rf.side_share(inside[0], total - inside[0]) > shares[2], "closer scores more"
+
+
+class TestSharedQualificationRule:
+    """: the venue's Target Size walk + Max Spread gate, one implementation."""
+
+    T = Decimal("10")
+
+    def test_side_state_table(self):
+        T = self.T
+        kw = dict(depth_truncated=False, window_capped=False)
+        assert rf.side_state([(0, T)], Decimal(0), **kw) == rf.SIDE_REACHED
+        assert rf.side_state([], Decimal(0), **kw) == rf.SIDE_UNMET   # no order to score
+        assert rf.side_state([(0, T)], T, **kw) == rf.SIDE_REACHED
+        assert rf.side_state([(0, T - 1)], T, **kw) == rf.SIDE_UNMET
+        assert rf.side_state([(0, T - 1)], T, depth_truncated=True,
+                             window_capped=False) == rf.SIDE_UNMEASURED
+        # ⛔ OUR window stopping the walk is not the book ending — never reached, never unmet.
+        assert rf.side_state([(0, T - 1)], T, depth_truncated=False,
+                             window_capped=True) == rf.SIDE_UNMEASURED
+        # A side read and found EMPTY really ends short; cut or capped, it is unmeasured.
+        assert rf.side_state([], T, **kw) == rf.SIDE_UNMET
+        assert rf.side_state([], T, depth_truncated=True,
+                             window_capped=False) == rf.SIDE_UNMEASURED
+
+    def test_book_qualification_gate(self):
+        R, U, M = rf.SIDE_REACHED, rf.SIDE_UNMET, rf.SIDE_UNMEASURED
+        ms, tick, bid = Decimal("0.035"), Decimal("0.001"), Decimal("0.40")
+        # No Max Spread: each side on its own.
+        assert rf.book_qualification(R, U, bid, None, None) == (True, False, "")
+        assert rf.book_qualification(M, R, None, bid, None) == (None, True, "")
+        # A KNOWN-unmet side forfeits BOTH sides whatever the other's state.
+        assert rf.book_qualification(M, U, None, None, ms) == (False, False, rf.GATE_UNMET)
+        assert rf.book_qualification(R, U, bid, None, ms) == (False, False, rf.GATE_UNMET)
+        assert rf.book_qualification(R, M, bid, None, ms) == (None, None, rf.GATE_UNMEASURED)
+        # "Sitting exactly on the limit still pays"; one tick wider does not.
+        assert rf.book_qualification(R, R, bid, bid + 2 * ms, ms) == (True, True, rf.GATE_PASS)
+        assert rf.book_qualification(R, R, bid, bid + 2 * ms + tick, ms) == (
+            False, False, rf.GATE_FAIL)

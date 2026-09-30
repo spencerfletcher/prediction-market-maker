@@ -125,8 +125,8 @@ The fix was structural rather than a guard. Both venues speak decimal strings on
 lossy intermediate was ours; parse to `Decimal` from the string and quantize explicitly at every
 rounding site with the venue's own rule. The migration was phased strangler-fig style, each phase
 green, because `Decimal + float` raises at the seam and a half-migrated state fails loudly rather
-than corrupting silently. The older Kalshi engine was the last float money path in the tree and is
-now exact. **[IMPLEMENTED] [TESTED]**
+than corrupting silently. The last float money path to go was an earlier Kalshi engine, since
+retired from this tree. **[IMPLEMENTED] [TESTED]**
 
 ## The test discipline that holds it together
 

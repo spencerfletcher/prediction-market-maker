@@ -1,8 +1,8 @@
 """Memory headroom guard — catch the next OOM before the kernel does.
 
 WHY. This box has 1.9 GB of RAM and has OOM-killed roughly every other day (six on record). Two
-hazards were fixed on 2026-07-27 alone, at 894 MB and 1.64 GB peak RSS. `bot/kalshi/maker.py`
-names SIGKILL as the one death that always strands live orders, and SIGKILL is exactly what the
+hazards were fixed on 2026-07-27 alone, at 894 MB and 1.64 GB peak RSS. SIGKILL
+is the one death that always strands live orders, and SIGKILL is exactly what the
 OOM killer sends — no handler, no cancel-all, no flatten.
 
 So the guard's job is narrow and specific: notice the approach and halt CLEANLY, through the
@@ -14,7 +14,7 @@ consumes exactly the resource this guard protects. It is reported, but does not 
 is usually somebody else, and halting the maker for another process's scratch files would be an
 observability fault making a money decision.
 
-FAIL DIRECTION IS DELIBERATELY *OPEN* HERE, and that is the opposite of `reconcile.py`'s rule.
+FAIL DIRECTION IS DELIBERATELY *OPEN* HERE, and that is the opposite of the cannot-verify rule (`bot/core/qty_parse.py`).
 The asymmetry is the point: an unreadable POSITION is missing evidence about money, so it must
 read as danger; an unreadable /proc/meminfo is missing evidence about a *proxy*, and carries no
 information about memory pressure at all. Halting a live maker because procfs hiccuped would be

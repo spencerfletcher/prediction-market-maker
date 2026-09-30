@@ -1,10 +1,14 @@
-"""Fail-closed venue-quantity parsing, shared by the reconciler and the maker supervisor.
+"""Fail-closed venue-quantity parsing, shared by the maker supervisor and the Poly probes.
 
-Moved here from `bot.runner.reconcile` 2026-08-13 (public-repo decoupling: the supervisor must
-not import the arb runner for a 16-line pure parser) — CODE byte-identical; the docstring's two
-self-references were re-homed. `reconcile` re-exports it, so its callers and tests are unchanged.
+Cannot-verify is not flat: an exception or unparseable quantity in a position read means
+CANNOT-VERIFY (`None`), never a fabricated 0; an empty list from a successful read means
+confirmed flat. Never collapse the two.
 """
 from __future__ import annotations
+
+import math
+
+from bot.core.money import CENTICENT, from_float, is_zero
 
 
 def _first_qty(item: dict, *keys: str) -> float | None:
@@ -24,3 +28,21 @@ def _first_qty(item: dict, *keys: str) -> float | None:
         except (TypeError, ValueError):
             continue
     return None
+
+
+# A venue position below wire resolution is NOT a position. Both venues report holdings to 2 dp
+# ("position_fp": "-8.00", Poly netPosition likewise), so anything under 1e-4 is residue, not size.
+# Direction: fail-SAFE either way. Dust reads as flat (no false halt); anything at or above wire
+# resolution still reports, so a real position can never be missed.
+_POSITION_STEP = CENTICENT   # same value as the fee grid, kept named for its own meaning
+
+
+def _is_real_position(qty: float) -> bool:
+    """True if `qty` is a genuine holding at venue resolution (dust-safe replacement for qty > 0).
+
+    A NON-FINITE qty reports True — fail toward alerting, never silently drop a position, so an
+    uninterpretable holding surfaces for an operator rather than vanishing. (It also avoids
+    from_float(NaN), which raises InvalidOperation.)"""
+    if not math.isfinite(qty):
+        return True
+    return not is_zero(from_float(qty), _POSITION_STEP)

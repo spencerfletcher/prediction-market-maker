@@ -26,7 +26,6 @@ import pytest
 from bot.core import config
 from bot.kalshi.client import (
     _v2_order_params,
-    kalshi_filled_qty,
     kalshi_order_filled,
 )
 
@@ -100,39 +99,33 @@ def test_unknown_side_or_action_raises_rather_than_guessing():
 def test_parsers_read_the_real_v2_create_response():
     """The regression that matters: against the real flat create response the OLD parsers
     returned 0.0/False silently — which flattens Poly while holding Kalshi (naked position)."""
-    assert kalshi_filled_qty(REAL_V2_CREATE) == pytest.approx(1.0)
     assert kalshi_order_filled(REAL_V2_CREATE) is True
 
 
 def test_partial_fill_is_not_reported_as_filled():
     partial = dict(REAL_V2_CREATE, fill_count="3.00", remaining_count="7.00")
-    assert kalshi_filled_qty(partial) == pytest.approx(3.0)
     assert kalshi_order_filled(partial) is False, "partial must NOT read as a full fill"
 
 
 def test_killed_fok_reads_as_zero():
     killed = dict(REAL_V2_CREATE, fill_count="0.00", remaining_count="10.00")
-    assert kalshi_filled_qty(killed) == 0.0
     assert kalshi_order_filled(killed) is False
 
 
 def test_parsers_still_handle_the_nested_GET_shape():
     """GET /portfolio/orders/{id} is nested WITH status — keep reading it (fixtures/diagnostics)."""
-    assert kalshi_filled_qty(NESTED_GET) == pytest.approx(1.0)
     assert kalshi_order_filled(NESTED_GET) is True
 
 
 def test_dry_run_shape_is_unchanged():
     """DRY short-circuits before the network and returns the nested dry_run stub. Behaviour must
     not drift: qty 0, not filled (call sites special-case DRY explicitly)."""
-    assert kalshi_filled_qty(DRY_RESP) == 0.0
     assert kalshi_order_filled(DRY_RESP) is False
 
 
 @pytest.mark.parametrize("junk", [None, "", 42, [], {}, {"order": None}, {"order": "x"},
                                  {"fill_count": "abc", "remaining_count": "0"}])
 def test_parsers_never_raise_on_junk(junk):
-    assert kalshi_filled_qty(junk) == 0.0
     assert kalshi_order_filled(junk) is False
 
 
@@ -276,12 +269,11 @@ async def test_fok_kill_409_returns_a_zero_fill_not_an_exception(_client):
     """A killed FOK is a NORMAL outcome — the order reached the engine and didn't fill. It must
     read as zero-fill so the caller's existing kfill==0 reconciliation (flatten the Poly leg) runs.
     Raising here skips the flatten entirely and leaves a naked leg."""
-    from bot.kalshi.client import kalshi_filled_qty, kalshi_order_filled
+    from bot.kalshi.client import kalshi_order_filled
     resp = _resp_409('{"error":{"code":"fill_or_kill_insufficient_resting_volume"}}')
     with patch("bot.kalshi.client.aiohttp.ClientSession", return_value=_session_for(resp)):
         out = await _client.create_order("KX-A", "yes", "buy", 10, "0.4500",
                                          time_in_force="fill_or_kill")
-    assert kalshi_filled_qty(out) == 0.0, "a kill must read as ZERO fill"
     assert kalshi_order_filled(out) is False
     assert out is not None, "must not be None — callers reconcile off the response"
 

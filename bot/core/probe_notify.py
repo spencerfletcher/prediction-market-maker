@@ -304,10 +304,6 @@ def for_lane(lane: str, *, url: Optional[str] = None,
 
 # ── renderers — the exact text that reaches the channel, testable without a maker ────────
 
-def _num(value: object) -> str:
-    return "--" if value is None else str(value)
-
-
 def _d3(value: Decimal) -> str:
     """DISPLAY ONLY — money/quantity at 3 decimal places.
 

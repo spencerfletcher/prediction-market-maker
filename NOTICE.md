@@ -16,7 +16,9 @@ measurements described below.
   the WS book feed and its degradation ladder, the private order feed and its echo watchdog,
   belief recovery from the venue's trade ledger, teardown ordering, teardown certification and the
   crash-recovery decision.
-- The shared venue request budget and the venue-health backoff latch.
+- The maker's pure accounting, quote-policy and tape-schema modules, extracted from the engine.
+- The shared venue request budget, the venue-health backoff latch, and the per-send request tape.
+- The Kalshi venue client layer: client, book feed, fee model and scanner.
 - The exact-`Decimal` money layer and the durable-write primitive, each function documenting the
   concrete failure it prevents.
 - The registry loader that resolves runtime configuration, with an example of the file's shape
@@ -29,7 +31,7 @@ measurements described below.
 
 Withheld: runtime configuration (seat selection, sizing, cadence and threshold values), the
 market-selection pipeline that produces it, measurement results, and deployment tooling. Production-derived constants and defaults are withheld (`README.md` § Limitations).
-The Polymarket US launch tooling is withheld. The included Kalshi launcher can place real orders when explicitly configured and armed.
+The Polymarket US launch tooling is withheld; nothing in this tree arms order placement.
 
 In particular:
 
@@ -63,7 +65,8 @@ someone skip the measurement and point capital at a book? The first ships; the s
 ## A note on completeness
 
 Because market selection and the operational stack are excluded, the Polymarket US maker cannot
-be started from this tree; the Kalshi launcher can, when explicitly configured and armed. That is
-a consequence of the boundary, not an accident of packaging. Everything that remains is the real
+be started from this tree, and nothing here arms order placement: the dry-run setting is on by
+default and the maker is constructed neither real nor out of shadow mode. That is a consequence of
+the boundary, not an accident of packaging. Everything that remains is the real
 code, imports cleanly, and the public test suite passes standalone; `README.md` § Limitations
 names the modules that ship without their tests.

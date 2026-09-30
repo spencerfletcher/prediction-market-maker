@@ -74,13 +74,13 @@ def test_fractional_close_is_APPENDED_AT_THE_END_and_round_trips(tmp_path):
     """⛔ ADDITIVE-AT-END, because `migrate_header` accepts nothing else: the on-disk header must
     be a PREFIX of `HEADER`. A column inserted mid-header would misfile every name-mapped read of
     every row written under the old one."""
-    # ⚠️ RE-AIMED 2026-09-02 when `latch_off_slugs` was appended after it [AMENDMENT 19c]. The
+    # ⚠️ RE-AIMED 2026-09-02 when `latch_off_slugs` was appended after it []. The
     # claim is unchanged in KIND — this column stays where it landed and nothing is reordered
     # ahead of it; only the tail of the header moved, which is the one edit `migrate_header`
     # accepts.
     # ⚠️ RE-AIMED AGAIN 2026-09-04 when `quote_mode` was appended — same kind
     # of edit, same rule: the tail grows, nothing ahead of it moves.
-    # ⚠️ RE-AIMED AGAIN 2026-09-10 when `clock_guard_slugs` was appended [AMENDMENT 41] — and
+    # ⚠️ RE-AIMED AGAIN 2026-09-10 when `clock_guard_slugs` was appended [] — and
     # aimed at the ORDER this time, not at an index, so the next tail column re-aims nothing.
     assert (run_manifest.HEADER.index("session_id")
             < run_manifest.HEADER.index("fractional_close")
@@ -109,7 +109,7 @@ def test_a_PRE_DUST_manifest_MIGRATES_and_keeps_every_old_value(tmp_path):
     assert (run_manifest.load_run_row("new-run", p) or {})["fractional_close"] == "off"
 
 
-# ── `latch_off_slugs` — the LATCH-ONLY CONTROL ARM's cells [AMENDMENT 19c, 2026-09-02] ─────────
+# ── `latch_off_slugs` — the LATCH-ONLY CONTROL ARM's cells [, 2026-09-02] ─────────
 
 def test_latch_off_slugs_is_APPENDED_AT_THE_END_and_round_trips_as_JSON(tmp_path):
     """⛔ ADDITIVE-AT-END, for `fractional_close`'s reason exactly: `migrate_header` requires the
@@ -198,16 +198,17 @@ def test_rebate_step_mode_is_APPENDED_AT_THE_END_and_a_BLANK_reads_as_floor(tmp_
     assert run_manifest.rebate_step_mode_of(None) == "floor"
 
 
-# ── `clock_guard_slugs` — the GAME-CLOCK GUARD's books [AMENDMENT 41, 2026-09-10] ──────────────
+# ── `clock_guard_slugs` — the GAME-CLOCK GUARD's books [, 2026-09-10] ──────────────
 
 def test_clock_guard_slugs_is_APPENDED_AT_THE_END_and_BLANK_IS_BLANK(tmp_path):
     """⛔ ADDITIVE-AT-END, for `latch_off_slugs`' reason exactly: `migrate_header` widens every
     manifest in place and accepts no other shape. ⛔ BLANK IS BLANK — no reader may read an
     empty cell as "every book was guarded", because the quote tape only carries
     `hold_cause=clock_guard` where the guard actually FIRED."""
-    assert run_manifest.HEADER[-1] == "clock_guard_slugs"
+    # `cap_arm` [politics cap_fills experiment] is appended after it, additive-at-end.
+    assert run_manifest.HEADER[-2:] == ["clock_guard_slugs", "cap_arm"]
     p = str(tmp_path / "runs.csv")
-    old = list(run_manifest.HEADER[:-1])
+    old = list(run_manifest.HEADER[:run_manifest.HEADER.index("clock_guard_slugs")])
     with open(p, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=old)
         w.writeheader()

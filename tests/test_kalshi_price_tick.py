@@ -6,7 +6,7 @@ exist [VERIFIED 2026-07-19 live, 15 series]: `linear_cent` (0.01 throughout) and
 
 `_parse_price_tick` used to read `price_ranges[0].step`, which on a tapered market is the 0.00–0.10
 TAIL — returning 0.001 for a market whose tick at any tradeable price is 0.01. Its output feeds
-`kalshi_tick_floor` on the fire path, and Kalshi rejects an off-tick price with HTTP 400.
+the tick floor on the fire path, and Kalshi rejects an off-tick price with HTTP 400.
 """
 from bot.kalshi.scanner import _parse_price_tick, price_tick_at
 
@@ -52,7 +52,7 @@ def test_both_known_ladder_shapes_agree_at_every_price_the_fire_path_has_used():
 
 
 def test_never_returns_zero_or_none():
-    """A zero tick divides-by-zero inside kalshi_tick_floor."""
+    """A zero tick divides-by-zero inside a tick floor."""
     assert _parse_price_tick({}) == 0.01
     assert _parse_price_tick({"price_ranges": []}) == 0.01
     assert _parse_price_tick({"price_ranges": [{"start": "0", "end": "1", "step": "0"}]}) == 0.01

@@ -31,7 +31,7 @@ pre-2026-08-27 era and nothing appends to it again.
 
 ⛔ THE COST, AND WHY `fold_patterns` IS NOT OPTIONAL. Splitting the writer splits the tape, and
 this repo's single most expensive log defect is a live-file-only read (`poly_live_mm_fills.csv`
-held 1,418 of its own 2,420 rows — 59%). Per-lane files make that worse, not better, unless
+held only part of its own rows). Per-lane files make that worse, not better, unless
 every consumer folds. So the read side gets ONE rule, here, and consumers call it rather than
 hand-rolling a glob — `the private design notes` § rotation carries the same list for humans.
 """
@@ -48,16 +48,32 @@ from datetime import datetime, timezone
 # transfers verbatim to a tape path, so importing it beats restating it. Restating a rule in a
 # second place is precisely how this repo's corrections fail to propagate.
 from bot.core.heartbeat import _LANE_RE as LANE_RE
+from bot.core.durable import repo_path
 
 __all__ = ["LANE_RE", "KNOWN_LANES", "lane_tape_path", "fold_patterns", "lane_fold_patterns",
            "fold_paths", "is_dry_tape", "is_bare_stem_family", "bare_stem_archives"]
+
+# The canonical maker/probe tape paths, anchored to the repo root so the default never depends on
+# the process cwd. An explicit path a caller passes is used as given.
+FILLS_CSV = repo_path("logs/poly_live_mm_fills.csv")
+QUOTES_CSV = repo_path("logs/poly_live_mm_quotes.csv")
+CYCLES_CSV = repo_path("logs/poly_live_mm_cycles.csv")
+ORDERS_CSV = repo_path("logs/poly_live_mm_orders.csv")
+TTL_CSV = repo_path("logs/poly_live_mm_ttl.csv")
+ADVEXIT_CSV = repo_path("logs/poly_live_mm_advexit.csv")
+AUDIT_SHADOW_CSV = repo_path("logs/poly_live_mm_audit_shadow.csv")
+RUNS_CSV = repo_path("logs/poly_live_mm_runs.csv")
+PICKS_CSV = repo_path("logs/probe_picks.csv")
+VERDICTS_CSV = repo_path("logs/probe_verdicts.csv")
+HOT_SLATE_CHANGES_CSV = repo_path("logs/hot_slate_changes.csv")
+HOT_SETTINGS_CHANGES_CSV = repo_path("logs/hot_settings_changes.csv")
 
 #: Every lane name this repo has ever stamped into a tape path.
 #:
 #: ⛔ **A DECLARED LIST, AND IT HAS TO BE — THE GRAMMAR CANNOT TELL A LANE FROM AN ARCHIVE TAG**
 #: [round 3]. `poly_live_mm_quotes.probe.csv` and `poly_live_mm_quotes.<run-id>.csv` are the same
 #: shape: `<stem>.<something><ext>`. One is another lane's live tape and must never fold into
-#: `--lane main`; the other is 6.3% of the main lane's own history and must always fold. `LANE_RE`
+#: `--lane main`; the other is part of the main lane's own history and must always fold. `LANE_RE`
 #: does not separate them (it matches `<run-id>`, `pre-qsize` and `dry-<run-id>` too) — only knowing
 #: which names are LANES does.
 #:
@@ -95,10 +111,10 @@ def fold_patterns(live_path: str, *, include_gz: bool = False) -> tuple[str, ...
     """Every glob a consumer must read to see the WHOLE family behind `live_path`.
 
     Three patterns, and each covers a failure that has actually happened:
-      1. the LEGACY shared file — frozen pre-lane history, still 59% of the fills tape;
+      1. the LEGACY shared file — frozen pre-lane history;
       2. `<stem>.*<ext>` — every PER-LANE tape (`.main`, `.probe`, `.wsprobe`) AND every manual
-         archive (`poly_live_mm_fills.<run-id>.csv` matched no `pre-*` pattern and cost every
-         fill-hazard number before 2026-08-09 42% of its population);
+         archive (`poly_live_mm_fills.<run-id>.csv` matched no `pre-*` pattern and once dropped out of
+         every fill-hazard number);
       3. `rotated/<stem>.*<ext>` — every frozen schema era, of every lane.
 
     ⚠️ `include_gz` is OFF by default: `.csv.gz` needs a `gzip.open` reader, and handing a
@@ -110,7 +126,7 @@ def fold_patterns(live_path: str, *, include_gz: bool = False) -> tuple[str, ...
     2026-08-01 incident, and this split is the only place that guard can live for all callers.
 
     ⛔ GLOB, NEVER A HANDWRITTEN LIST: a list omits the rotation that happens after it is
-    written, which is exactly how a three-file `FILL_TAPES` constant dropped 58% of the tape.
+    written, which is exactly how a three-file `FILL_TAPES` constant dropped part of the tape.
 
     ⚠️ Passing an already-lane-stamped path (`…fills.probe.csv`) narrows the fold to THAT lane
     plus its rotated eras — deliberate: an operator who names a lane meant that lane.
@@ -144,18 +160,15 @@ def lane_fold_patterns(live_path: str, lane: str | None, *,
     OF THAT SENTENCE ARE LOAD-BEARING** [round 3, BLOCKING A]. The constraint is "the bare stem's
     own family, and NO named lane's", and **a glob cannot express it**: `<stem>.*<ext>` also matches
     `…quotes.probe.pre-latchactive.csv`, while narrowing to `<stem>.pre-*` / `<stem>.upto-*` drops
-    `logs/rotated/poly_live_mm_quotes.<run-id>.csv` — a MANUAL archive holding 39,879 real main-lane
-    rows (run `legacy-<run-id>-real-backfill`), **6.3% of the main-lane quote population**, and the
-    exact file `fold_patterns`' own docstring names as the 42% incident. Round 2 traded the probe
-    leak for that silent 6.3% truncation. So the wide glob comes back and `is_bare_stem_family`
+    the bare stem's manual archives (real main-lane rows) — a silent truncation. So the wide glob
+    comes back and `is_bare_stem_family`
     decides, which means this half returns EXISTING PATHS rather than patterns.
       · a `.<lane>.…` component (`KNOWN_LANES`) ⇒ NOT ours — it is that lane's family, already
         folded by the lane half above;
       · `is_dry_tape` ⇒ NOT ours. ⚠️ **AN ASYMMETRY WITH `fold_patterns`, STATED ON PURPOSE**: that
         function returns patterns which DO match `.dry` tapes and documents `fold_paths` as the
         guard. Here the paths are concrete, so a dry tape would reach a real-money read with no
-        second chance to drop it — `logs/rotated/poly_live_mm_quotes.dry.pre-qsize.csv` is on disk
-        today. Dropping it here is the 2026-08-01 incident's own rule, not a new policy.
+        second chance to drop it; dropping it here keeps dry rows out of real-money reads.
       · a non-archive suffix (`…<run-id>.csv.prebackfill-20260815`, `.csv.tmp`) ⇒ NOT ours.
     ⚠️ RESOLUTION AT CALL TIME: this half is a snapshot of the directory, not a standing glob. The
     final line already resolves literals, so the caller's contract is unchanged.
@@ -189,7 +202,7 @@ def is_bare_stem_family(path: str, live_path: str) -> bool:
 
     The `--lane main` question, stated once [round 3, BLOCKING A]. True for the live bare file and
     for every archive of it (`…quotes.pre-qsize.csv`, `…quotes.upto-<id>.csv.gz`, and the MANUAL
-    `…quotes.<run-id>.csv`, which is 6.3% of the main-lane quote population); False for another lane's
+    `…quotes.<run-id>.csv`); False for another lane's
     file, for a dry tape and for a non-archive leftover.
 
     ⛔ The lane test is on the FIRST post-stem component only. `…quotes.main.dry.pre-latchactive.csv`
@@ -253,7 +266,8 @@ def fold_paths(live_path: str, *, include_dry: bool = False,
 _UPTO_STAMP_RE = re.compile(r"\.upto-(\d{8}T\d{6})\.")
 
 
-def archives_in_window(paths: Sequence[str], *, lo: float, hi: float) -> list[str]:
+def archives_in_window(paths: Sequence[str], *, lo: float, hi: float,
+                       keep_prior: bool = False, keep_next: bool = False) -> list[str]:
     """The members of a rotation family that CAN hold a row with `lo <= ts <= hi`, by NAME.
 
     A size-rotated archive `<stem>.upto-<UTC stamp>.csv[.gz]` ends at its stamp and starts at the
@@ -262,6 +276,12 @@ def archives_in_window(paths: Sequence[str], *, lo: float, hi: float) -> list[st
     floor in `poly_probe_night._presence_paths` kept every archive compressed after the floor.
     Unstamped members (the live tape, `pre-<schema>` freezes, manual archives) are always kept;
     the caller's row filter still decides. Order is preserved.
+
+    `keep_prior` also keeps the last archive ending BEFORE `lo`: the stamp is floored to the
+    second (`spread_tape.rotate_oversized`), so an unheld row (the trade writer with no fills
+    tape) can sit up to 1 s past it. `keep_next` also keeps the first archive starting AFTER `hi`:
+    the trade writer holds rows `self_print.HOLD_S` and rotates after the drain, so the next
+    archive opens with rows up to that long BEFORE the previous stamp.
     """
     stamped: list[tuple[float, str]] = []
     for p in paths:
@@ -272,8 +292,18 @@ def archives_in_window(paths: Sequence[str], *, lo: float, hi: float) -> list[st
     stamped.sort()
     keep: set[str] = set()
     prev_end = float("-inf")
+    prior: str | None = None
+    nxt: str | None = None
     for end, p in stamped:
         if end >= lo and prev_end <= hi:
             keep.add(p)
+        elif end < lo:
+            prior = p
+        elif nxt is None:
+            nxt = p
         prev_end = end
+    if keep_prior and prior is not None:
+        keep.add(prior)
+    if keep_next and nxt is not None:
+        keep.add(nxt)
     return [p for p in paths if p in keep or not _UPTO_STAMP_RE.search(os.path.basename(p))]

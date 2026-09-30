@@ -11,6 +11,7 @@
     "cap_fills_registered": [1],
     "max_cells": 1,
     "max_seconds": 1,
+    "max_cells_per_second": "1",
     "loss_cap": "1",
     "requote_s": 1.0,
     "requote_arms_registered": [1],
@@ -20,7 +21,7 @@
     "quotability_gate": {
       "mode": "off",
       "window_s": 1,
-      "min_two_sided_share": "0",
+      "min_two_sided_share": "1",
       "min_arrivals_per_h": 1
     }
   },
@@ -36,7 +37,7 @@
     "requote_ab": false,
     "requote_arms_s": ["1"],
     "rebate_step": false,
-    "rebate_step_mode": "off",
+    "rebate_step_mode": "floor",
     "rebate_step_max": 1,
     "depth_sidecar": false,
     "gamestate_sidecar": false,
@@ -44,7 +45,7 @@
   },
   "latch": {
     "_amendment": "example",
-    "rule": "off",
+    "rule": "kill_reverted_lifetime",
     "ban_arms_s": [1],
     "control_share": "0",
     "off_classes": ["example-class"]

@@ -19,7 +19,7 @@ import math
 
 import pytest
 
-from bot.kalshi.fees import _kalshi_taker_fee, kalshi_tick_floor
+from bot.kalshi.fees import _kalshi_taker_fee
 
 
 # ── Ground truth: what Kalshi ACTUALLY charged (fee_cost from /portfolio/fills) ──────────
@@ -116,41 +116,3 @@ def test_kalshi_fee_per_contract_is_now_size_independent():
     ceiling is negligible, so the per-contract fee is effectively size-independent."""
     assert _kalshi_taker_fee(0.50, count=10) == pytest.approx(0.0175)
     assert _kalshi_taker_fee(0.50, count=1) == pytest.approx(_kalshi_taker_fee(0.50, count=10))
-
-
-# ── kalshi_tick_floor (same move; Decimal-boundary pins live in test_decimal_phase1.py) ───────
-
-def test_kalshi_tick_floor_rounds_sub_cent_down():
-    """Sub-cent prices (the bug that 400-rejected the Kalshi leg) floor to <n>."""
-    assert kalshi_tick_floor(0.2850) == pytest.approx(0.28)
-    assert kalshi_tick_floor(0.3047) == pytest.approx(0.30)
-    assert kalshi_tick_floor(0.7150) == pytest.approx(0.71)
-
-
-def test_kalshi_tick_floor_leaves_whole_cents_unchanged():
-    """Float noise must not knock a whole cent down a tick (0.29 stays 0.29)."""
-    assert kalshi_tick_floor(0.29) == pytest.approx(0.29)
-    assert kalshi_tick_floor(0.01) == pytest.approx(0.01)
-    assert kalshi_tick_floor(0.70) == pytest.approx(0.70)
-
-
-def test_kalshi_tick_floor_honors_a_non_default_tick():
-    """A live non-<n> tick floors to that grid (defensive; all markets are <n> today)."""
-    assert kalshi_tick_floor(0.2850, 0.05) == pytest.approx(0.25)   # nickel floor
-    assert kalshi_tick_floor(0.27, 0.05) == pytest.approx(0.25)
-    assert kalshi_tick_floor(0.30, 0.05) == pytest.approx(0.30)
-
-
-def test_kalshi_tick_floor_default_tick_is_behavior_preserving():
-    """Passing the 0.01 default is identical to the no-arg call at today's <n> tick — the swap
-    changes nothing now. Compare call-to-call (exact), plus the literal cent value."""
-    for p in (0.2850, 0.3047, 0.7150, 0.29, 0.01):
-        assert kalshi_tick_floor(p, 0.01) == kalshi_tick_floor(p)
-    assert kalshi_tick_floor(0.2850, 0.01) == pytest.approx(0.28)
-
-
-def test_kalshi_tick_floor_keeps_no_side_price_on_tick():
-    """For a NO buy we send yes_price = 1 - floor(limit); both stay whole cents."""
-    limit = kalshi_tick_floor(0.2850)        # 0.28
-    yes_price = round(1.0 - limit, 4)         # 0.72
-    assert (yes_price * 100) % 1 == pytest.approx(0.0)

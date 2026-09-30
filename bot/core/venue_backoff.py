@@ -1,8 +1,8 @@
 """
 bot/core/venue_backoff.py
 ─────────────────────────
-The shared VENUE-HEALTH LATCH — one small file on disk that lets every producer on this box
-hold itself back while the venue (or Cloudflare in front of it) is refusing us.
+The shared VENUE-HEALTH LATCH — one small file on disk with global 5xx degradation and
+source-scoped Cloudflare/rate bans.
 
 WHY THIS EXISTS
 ───────────────
@@ -30,8 +30,7 @@ WHAT THIS IS AND IS NOT
   its client with the default (False) and is therefore never starved by a producer's latch — its
   budget discipline is its own, and a producer's observation must not stop a real-money run from
   reading its own book.
-- It is **not** a rate limiter, a circuit breaker with half-open probing, or a retry policy. It is
-  one boolean-with-a-deadline that several unrelated processes can agree on.
+- It is **not** a rate limiter, a circuit breaker with half-open probing, or a retry policy.
 - It is **fail-OPEN by construction**: a missing, unreadable, corrupt or expired latch means "no
   backoff", i.e. business as usual. That is the right direction here — the cost of a false latch
   is a lost producer pass (self-healing next tick), but the cost of a latch that cannot be cleared
@@ -44,16 +43,15 @@ THE FILE
 `logs/venue_backoff.json`, written atomically+durably through `bot.core.durable` (the same rail
 the loss cap and heartbeat use — SIGKILL is the death this box actually suffers):
 
-    {"kind": "ban", "until": 1756270000.0, "since": 1756268500.0,
-     "duration_s": 1500.0, "extends": 0, "reason": "RateLimitError: error code: 1015",
-     "written_by": "poly_market_screen", "written_at": 1756268500.0}
+    {"schema": 2, "global": null,
+     "routes": {"default": {"kind": "ban", "until": 1756270000.0, ...}}}
 
-`kind` is ordered: `degraded` < `ban`. A degraded observation may never shorten or downgrade an
-active ban, and `until` never moves BACKWARDS — two processes racing can only ever agree on a
-longer hold, which is the safe direction against a limiter that punishes requests-during-ban.
+`degraded` is global; `ban` is keyed by `venue_budget.source_label`. Legacy unscoped records remain
+global until expiry so a new reader cannot bypass a live old-format ban.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import sys
@@ -95,12 +93,37 @@ DEGRADED_WINDOW_S = 5 * 60.0
 BAN = "ban"
 DEGRADED = "degraded"
 _KIND_RANK = {DEGRADED: 1, BAN: 2}
+_SCHEMA_VERSION = 2
+_LOCK_TIMEOUT_S = 0.25
+_LOCK_POLL_S = 0.01
+_STATE_MODE = 0o644
 
-#: Cloudflare's rate-limit page says `error code: 1015` in the BODY of an otherwise ordinary
-#: 4xx/403/429 — the status alone does not identify it, so the text is scanned too. Word-bounded
-#: so a market id or a quantity that happens to contain 1015 cannot arm a 25-minute hold.
-_CF_1015_RE = re.compile(r"\b1015\b")
+#: Cloudflare's rate-limit page says `error code: 1015` / `Error 1015` in the BODY of an otherwise
+#: ordinary 4xx/403/429 — the status alone does not identify it, so the text is scanned too. Only
+#: the ERROR-CODE framing counts, read on tag-stripped text (the HTML page splits "Error" and
+#: "1015" across spans): a bare 1015 in a payload (a price, a market id) is not Cloudflare.
+#: Shared with `venue_budget` (ban matcher and diagnostic `cf_code=`), which imports it from here.
+_TAG_RE = re.compile(r"<(script|style)\b.*?</\1\s*>|<[^>]*>", re.IGNORECASE | re.DOTALL)
+_CF_CODE_RE = re.compile(r"error\s*(?:code:?\s*)?(1\d{3})\b", re.IGNORECASE)
 _RATE_TEXT_RE = re.compile(r"rate.?limit|too many requests", re.IGNORECASE)
+_CLOUDFLARE_RE = re.compile(r"cloudflare", re.IGNORECASE)
+#: Cloudflare's "Access denied" page, NAMED, in match order (`venue_budget`'s `cf_match=` names).
+CF_ACCESS_DENIED_ALTS = (("access_denied_cloudflare", r"access denied.{0,400}cloudflare"),
+                         ("cloudflare_access_denied", r"cloudflare.{0,400}access denied"))
+_CF_ACCESS_DENIED_RE = re.compile("|".join(p for _, p in CF_ACCESS_DENIED_ALTS),
+                                  re.IGNORECASE | re.DOTALL)
+
+
+def normalize_error_text(text: str) -> str:
+    """Tags stripped, whitespace collapsed. The caller bounds `text`; this adds no read."""
+    return " ".join(_TAG_RE.sub(" ", text).split())
+
+
+def cf_error_code(normalized: str) -> str:
+    """The Cloudflare error number the page STATES ("error code: 1015", "Error 1015"), or "".
+    `1015` wins when stated at all, so the ban matcher and the diagnostic cannot disagree on it."""
+    codes = _CF_CODE_RE.findall(normalized)
+    return "1015" if "1015" in codes else (codes[0] if codes else "")
 
 
 class VenueBackoff(Exception):
@@ -131,6 +154,29 @@ class VenueBackoff(Exception):
 _memo: tuple[Any, Any] = (None, None)
 
 
+def _valid_record(obj: object, path: str, label: str) -> Optional[dict]:
+    if obj is None:
+        return None
+    if not isinstance(obj, dict) or obj.get("kind") not in _KIND_RANK:
+        log.error(f"venue_backoff: UNRECOGNISED {label} latch shape in {path} "
+                  f"({str(obj)[:200]}) — treating as NO LATCH")
+        return None
+    try:
+        obj["until"] = float(obj["until"])
+    except (KeyError, TypeError, ValueError):
+        log.error(f"venue_backoff: {label} latch in {path} has no usable `until` "
+                  f"({obj.get('until')!r}) — treating as NO LATCH")
+        return None
+    # A hand-edited or bogus far-future `until` must not hold forever: no legitimate write lands
+    # past its own `written_at` (else `since`) + `MAX_S` — rule 3 caps each hold at `MAX_S`.
+    anchor = obj.get("written_at", obj.get("since"))
+    try:
+        obj["until"] = min(obj["until"], float(anchor) + MAX_S)
+    except (TypeError, ValueError):
+        pass
+    return obj
+
+
 def _read_raw(path: str) -> Optional[dict]:
     """The parsed file, or None when absent/corrupt/unrecognised. Corrupt is LOUD."""
     global _memo
@@ -153,24 +199,26 @@ def _read_raw(path: str) -> Optional[dict]:
                   f"Delete it if this persists; producers are running unheld.")
         _memo = (key, None)
         return None
-    if not isinstance(obj, dict) or obj.get("kind") not in _KIND_RANK:
-        if obj is not None:
-            log.error(f"venue_backoff: UNRECOGNISED latch shape in {path} "
-                      f"({str(obj)[:200]}) — treating as NO LATCH")
-        _memo = (key, None)
-        return None
-    try:
-        obj["until"] = float(obj["until"])
-    except (KeyError, TypeError, ValueError):
-        log.error(f"venue_backoff: latch in {path} has no usable `until` "
-                  f"({obj.get('until')!r}) — treating as NO LATCH")
-        _memo = (key, None)
-        return None
+    if isinstance(obj, dict) and obj.get("schema") == _SCHEMA_VERSION:
+        obj["global"] = _valid_record(obj.get("global"), path, "global")
+        routes = obj.get("routes")
+        if not isinstance(routes, dict):
+            log.error(f"venue_backoff: UNRECOGNISED routes shape in {path} — treating routes as empty")
+            routes = {}
+        obj["routes"] = {str(source): record for source, raw in routes.items()
+                         if (record := _valid_record(raw, path, f"route {source!r}")) is not None}
+    else:
+        obj = _valid_record(obj, path, "legacy")
     _memo = (key, obj)
     return obj
 
 
-def read_latch(path: Optional[str] = None, *, now: Optional[float] = None) -> Optional[dict]:
+def _active(record: Optional[dict], now: float) -> Optional[dict]:
+    return record if record is not None and record["until"] > now else None
+
+
+def read_latch(path: Optional[str] = None, *, now: Optional[float] = None,
+               source: Optional[str] = None) -> Optional[dict]:
     """The ACTIVE latch, or None when there is none (absent, corrupt, or expired).
 
     Expiry is the whole retry mechanism: nothing clears the latch, it simply stops being true.
@@ -181,13 +229,50 @@ def read_latch(path: Optional[str] = None, *, now: Optional[float] = None) -> Op
     obj = _read_raw(path or LATCH_PATH)
     if obj is None:
         return None
-    return None if obj["until"] <= ts else obj
+    if obj.get("schema") != _SCHEMA_VERSION:
+        # Compatibility: an old unscoped ban has unknown origin, so every source obeys it until
+        # expiry. Treating it as `default` could send a bound collector into a still-live old ban.
+        return _active(obj, ts)
+    global_latch = _active(obj.get("global"), ts)
+    if source is None:
+        candidates = [latch for record in (obj.get("routes") or {}).values()
+                      if (latch := _active(record, ts)) is not None]
+        if global_latch is not None:
+            candidates.append(global_latch)
+        return max(candidates, key=lambda latch: (_KIND_RANK[latch["kind"]], latch["until"]),
+                   default=None)
+    route_latch = _active((obj.get("routes") or {}).get(source), ts) if source else None
+    if route_latch is not None and (global_latch is None or
+                                    _KIND_RANK[route_latch["kind"]] >=
+                                    _KIND_RANK[global_latch["kind"]]):
+        return route_latch
+    return global_latch
 
 
-def raise_if_active(path: Optional[str] = None, *, now: Optional[float] = None) -> None:
+def read_route_latch(source: str, path: Optional[str] = None, *,
+                     now: Optional[float] = None) -> Optional[dict]:
+    """The active v2 ban for exactly `source`; legacy unscoped records are not route records."""
+    ts = time.time() if now is None else float(now)
+    obj = _read_raw(path or LATCH_PATH)
+    if obj is None or obj.get("schema") != _SCHEMA_VERSION:
+        return None
+    return _active((obj.get("routes") or {}).get(source), ts)
+
+
+def read_global_latch(path: Optional[str] = None, *, now: Optional[float] = None) -> Optional[dict]:
+    """The active global record; a legacy unscoped record is global by compatibility policy."""
+    ts = time.time() if now is None else float(now)
+    obj = _read_raw(path or LATCH_PATH)
+    if obj is None:
+        return None
+    return _active(obj if obj.get("schema") != _SCHEMA_VERSION else obj.get("global"), ts)
+
+
+def raise_if_active(path: Optional[str] = None, *, now: Optional[float] = None,
+                    source: Optional[str] = None) -> None:
     """Raise `VenueBackoff` when the latch is active. The read-side check, in one line."""
     ts = time.time() if now is None else float(now)
-    latch = read_latch(path, now=ts)
+    latch = read_latch(path, now=ts, source=source)
     if latch is not None:
         raise VenueBackoff(latch["kind"], latch["until"], latch["until"] - ts,
                            str(latch.get("reason", "unrecorded")))
@@ -214,31 +299,109 @@ def _writer_name() -> str:
         return "unknown"
 
 
+class BackoffWriteRefused(RuntimeError):
+    """The stable sidecar lock could not be acquired; no latch state was read or written."""
+
+
+class _StateLock:
+    """Bounded exclusive lock on `<latch>.lock`, stable across atomic latch replacement."""
+
+    def __init__(self, path: str) -> None:
+        self._path = f"{path}.lock"
+        self._fd: Optional[int] = None
+
+    def __enter__(self) -> bool:
+        os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
+        try:
+            self._fd = os.open(self._path, os.O_CREAT | os.O_RDWR, _STATE_MODE)
+        except OSError as exc:
+            log.error(f"venue_backoff: cannot open {self._path} ({exc}) — write refused")
+            return False
+        deadline = time.monotonic() + _LOCK_TIMEOUT_S
+        while True:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except (BlockingIOError, InterruptedError):
+                if time.monotonic() >= deadline:
+                    log.error(f"venue_backoff: {self._path} held >{_LOCK_TIMEOUT_S}s — write refused")
+                    os.close(self._fd)
+                    self._fd = None
+                    return False
+                time.sleep(_LOCK_POLL_S)
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._fd is not None:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            os.close(self._fd)
+            self._fd = None
+
+
 def arm(kind: str, reason: str, *, path: Optional[str] = None,
-        now: Optional[float] = None) -> dict:
+        now: Optional[float] = None, source: Optional[str] = None,
+        hold_s: Optional[float] = None) -> dict:
+    """Serialize the latch read-modify-write on a stable sidecar inode."""
+    if kind not in _KIND_RANK:
+        raise ValueError(f"venue_backoff.arm: unknown kind {kind!r}")
+    p = path or LATCH_PATH
+    with _StateLock(p) as locked:
+        if not locked:
+            raise BackoffWriteRefused(f"venue_backoff: lock unavailable — write refused ({p})")
+        return _arm_locked(kind, reason, path=p, now=now, source=source, hold_s=hold_s)
+
+
+def _arm_locked(kind: str, reason: str, *, path: str,
+                now: Optional[float], source: Optional[str],
+                hold_s: Optional[float] = None) -> dict:
     """Arm (or EXTEND) the latch. Returns the latch now in force.
 
     Three rules, all of which exist because several unrelated processes write this file:
 
     1. **A lower-severity observation never downgrades a higher-severity latch.** A stray 5xx seen
-       during a CF ban must not replace a 25-minute ban with a 10-minute degraded hold — that
+       during a CF ban must not replace a ban hold with a 10-minute degraded hold — that
        would resume into the ban and extend it.
     2. **`until` never moves backwards.** Racing writers can only agree on a longer hold.
     3. **Same-severity re-arming EXTENDS exponentially**, capped at `MAX_S`. A venue still erroring
        when the hold lapses is a venue that needed a longer hold.
+
+    `hold_s` replaces the base hold AND skips rule 3: an edge-stated wait held for the budget
+    ban's own hold (`venue_budget.install`, first or repeat trip) never escalates; rule 2 stands.
     """
-    if kind not in _KIND_RANK:
-        raise ValueError(f"venue_backoff.arm: unknown kind {kind!r}")
-    p = path or LATCH_PATH
+    global _memo
+    p = path
     ts = time.time() if now is None else float(now)
-    cur = read_latch(p, now=ts)
+    # Under the lock, never trust the parse memo: a same-size replace inside one mtime tick
+    # keeps its key and would hide another process's arm.
+    _memo = (None, None)
+    raw = _read_raw(p)
+    scoped = source is not None or (raw or {}).get("schema") == _SCHEMA_VERSION
+    if scoped:
+        if isinstance(raw, dict) and raw.get("schema") == _SCHEMA_VERSION:
+            doc = {"schema": _SCHEMA_VERSION, "global": raw.get("global"),
+                   "routes": dict(raw.get("routes") or {})}
+        else:
+            # A live legacy record remains global because its route is unknowable.
+            doc = {"schema": _SCHEMA_VERSION,
+                   "global": raw if raw is not None and raw.get("until", 0.0) > ts else None,
+                   "routes": {}}
+        route_source = source if kind == BAN else None
+        cur = _active(doc["routes"].get(route_source), ts) if route_source else _active(
+            doc.get("global"), ts)
+    else:
+        doc = None
+        route_source = None
+        cur = read_latch(p, now=ts)
 
     if cur is not None and _KIND_RANK[cur["kind"]] > _KIND_RANK[kind]:
         return cur                                          # rule 1
 
     base = BAN_S if kind == BAN else DEGRADED_S
     since, extends, duration = ts, 0, base
-    if cur is not None and cur["kind"] == kind:              # rule 3
+    if hold_s is not None:
+        duration = min(max(0.0, float(hold_s)), MAX_S)
+        if cur is not None and cur["kind"] == kind and cur["until"] >= ts + duration:
+            return cur          # a longer same-kind latch keeps its escalation history untouched
+    elif cur is not None and cur["kind"] == kind:              # rule 3
         try:
             prev = float(cur.get("duration_s", base))
         except (TypeError, ValueError):
@@ -263,8 +426,18 @@ def arm(kind: str, reason: str, *, path: Optional[str] = None,
         "written_by": _writer_name(),
         "written_at": ts,
     }
-    durable.write_json_durable(p, latch)
-    global _memo
+    if source is not None:
+        latch["source"] = source if kind == BAN else "global"
+        latch["observed_source"] = source
+    if doc is None:
+        out = latch
+    elif route_source:
+        doc["routes"][route_source] = latch
+        out = doc
+    else:
+        doc["global"] = latch
+        out = doc
+    durable.write_json_durable(p, out)
     _memo = (None, None)            # our own write invalidates the parse memo
     log.warning(f"venue_backoff: ARMED {kind} until +{ (until - ts) / 60:.1f} min "
                 f"(extends={extends}) — {latch['reason']}")
@@ -317,14 +490,15 @@ def classify(exc: BaseException) -> Optional[str]:
         # traffic that never left the box — a hold that extends itself forever, which is exactly
         # the stuck-latch state `venue_backoff_status` has to page for.
         return None
-    text = _error_text(exc)
+    text = normalize_error_text(_error_text(exc))
     status = getattr(exc, "status_code", None)
-    if _CF_1015_RE.search(text) or _RATE_TEXT_RE.search(text):
+    if cf_error_code(text) == "1015" or (_RATE_TEXT_RE.search(text) and _CLOUDFLARE_RE.search(text)):
         return BAN
-    if RateLimitError and isinstance(exc, RateLimitError):
-        return BAN
-    if isinstance(status, int) and status == 429:
-        return BAN
+    if (RateLimitError and isinstance(exc, RateLimitError)) or status == 429:
+        # A 429 is a ban only with a Cloudflare page behind it. A bare application 429 is
+        # `venue_budget.is_app_limit`'s one-second box pause — None here, never the route ban latch
+        # (and not DEGRADED, whose threshold would arm a 10-min latch off a pacing signal).
+        return BAN if _CF_ACCESS_DENIED_RE.search(text) else None
     if InternalServerError and isinstance(exc, InternalServerError):
         return DEGRADED
     if isinstance(status, int) and 500 <= status < 600:
@@ -357,7 +531,9 @@ class ErrorWatcher:
         self.window_s = float(window_s)
         self._hits: list[float] = []
 
-    def record(self, exc: BaseException, *, now: Optional[float] = None) -> Optional[dict]:
+    def record(self, exc: BaseException, *, now: Optional[float] = None,
+               source: Optional[str] = None,
+               ban_hold_s: Optional[float] = None) -> Optional[dict]:
         """Note one venue error. Returns the latch it armed, or None if it armed nothing.
 
         Returning the latch (rather than raising) is what lets a caller decide: a producer mid-pass
@@ -368,14 +544,15 @@ class ErrorWatcher:
         if kind is None:
             return None
         if kind == BAN:
-            return arm(BAN, _error_text(exc), path=self.path, now=ts)
+            return arm(BAN, _error_text(exc), path=self.path, now=ts, source=source,
+                       hold_s=ban_hold_s)
 
         # DEGRADED. If a degraded hold is ALREADY in force, every further 5xx extends it — the
         # venue is telling us the hold was too short. Otherwise count within the window.
-        cur = read_latch(self.path, now=ts)
+        cur = read_global_latch(self.path, now=ts)
         if cur is not None and cur["kind"] == DEGRADED:
             self._hits = [ts]
-            return arm(DEGRADED, _error_text(exc), path=self.path, now=ts)
+            return arm(DEGRADED, _error_text(exc), path=self.path, now=ts, source=source)
         if cur is not None:                      # a BAN outranks; do not touch it
             return None
         self._hits = [h for h in self._hits if ts - h < self.window_s]
@@ -383,7 +560,7 @@ class ErrorWatcher:
         if len(self._hits) < self.threshold:
             return None
         self._hits = []
-        return arm(DEGRADED, _error_text(exc), path=self.path, now=ts)
+        return arm(DEGRADED, _error_text(exc), path=self.path, now=ts, source=source)
 
 
 # ── status (opswatch) ────────────────────────────────────────────────────────────────────────
@@ -399,28 +576,42 @@ def venue_backoff_status(*, path: Optional[str] = None, now: Optional[float] = N
     """
     ts = time.time() if now is None else float(now)
     p = path or LATCH_PATH
-    latch = read_latch(p, now=ts)
+    raw = _read_raw(p)
     problems: list[str] = []
     notes: list[str] = []
-    row = {
-        "path": p,
-        "kind": None if latch is None else latch["kind"],
-        "remaining_s": None if latch is None else max(0.0, latch["until"] - ts),
-        "extends": None if latch is None else latch.get("extends"),
-        "reason": None if latch is None else str(latch.get("reason", ""))[:120],
-    }
-    if latch is None:
-        return row, problems, notes
-    notes.append(describe(latch, now=ts))
-    try:
-        held_for = ts - float(latch.get("since", ts))
-    except (TypeError, ValueError):
-        held_for = 0.0
-    if held_for > MAX_S:
-        problems.append(
-            f"venue backoff: the {latch['kind']} latch has been continuously in force for "
-            f"{held_for / 3600:.1f}h — producers have been holding that whole time, so the flow "
-            f"map is going stale and poly_event_risk gate 7 will start refusing launches. Check "
-            f"the venue, then `rm logs/venue_backoff.json` if it is a stuck writer rather than a "
-            f"real outage.")
+    legacy = raw is not None and raw.get("schema") != _SCHEMA_VERSION
+    global_latch = _active(raw if legacy else (raw or {}).get("global"), ts)
+    route_latches = [] if legacy else [
+        (source, latch) for source, record in sorted(((raw or {}).get("routes") or {}).items())
+        if (latch := _active(record, ts)) is not None]
+
+    def summary(latch: Optional[dict], *, source: str) -> dict:
+        return {
+            "source": source,
+            "kind": None if latch is None else latch["kind"],
+            "remaining_s": None if latch is None else max(0.0, latch["until"] - ts),
+            "extends": None if latch is None else latch.get("extends"),
+            "reason": None if latch is None else str(latch.get("reason", ""))[:120],
+            "legacy": legacy and source == "global",
+        }
+
+    global_row = summary(global_latch, source="global")
+    row = {"path": p, "global": global_row,
+           "routes": [summary(latch, source=source) for source, latch in route_latches],
+           # Compatibility for callers that only displayed the old single latch.
+           "kind": global_row["kind"]}
+    for label, latch in ([('global', global_latch)] + route_latches):
+        if latch is None:
+            continue
+        notes.append(f"venue backoff [{label}]: " + describe(latch, now=ts).split(": ", 1)[1])
+        try:
+            held_for = ts - float(latch.get("since", ts))
+        except (TypeError, ValueError):
+            held_for = 0.0
+        if held_for > MAX_S:
+            problems.append(
+                f"venue backoff [{label}]: the {latch['kind']} latch has been continuously in "
+                f"force for {held_for / 3600:.1f}h — producers have been holding that whole "
+                f"time, so the flow map is going stale and poly_event_risk gate 7 will start "
+                f"refusing launches. Check the venue and the latch writer.")
     return row, problems, notes

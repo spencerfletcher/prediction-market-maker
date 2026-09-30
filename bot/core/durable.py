@@ -7,17 +7,17 @@ WHY THIS EXISTS
 ───────────────
 Every rail in this package — the alert-delivery ledger, the heartbeat, the maker's crash state —
 has the same requirement: *the record must already be on disk when the process dies*, because the
-death this repo actually suffers is SIGKILL (six OOM kills on record; `bot/kalshi/maker.py` names
-SIGKILL as the one death that always strands live orders). SIGKILL runs no `finally`, no `atexit`,
+death this repo actually suffers is SIGKILL (six OOM kills on record; SIGKILL is the one
+death that always strands live orders). SIGKILL runs no `finally`, no `atexit`,
 no signal handler. A rail that writes its state during cleanup protects nothing against it.
 
-`PositionTracker._save` had the atomic half right and the durable half missing: tmp file →
+The old position-tracker save had the atomic half right and the durable half missing: tmp file →
 `os.replace` is ATOMIC (a concurrent reader sees the old bytes or the new ones, never a splice) but
 after `os.replace` returns, both the data and the rename may still be only in the page cache. A
 power loss or a hard reset can therefore leave the OLD contents, a zero-length file, or garbage —
 which is what makes "refuse to boot on a corrupt state file" a routine event rather than a rare
 one. the private design notes 1.3 names the gap; this module closes it, and
-`PositionTracker._save` now routes through it.
+durable writers (e.g. the maker_state writer) route through it.
 
 Durability needs THREE steps, and skipping any one of them still passes a round-trip test:
   1. write to a sibling tmp file, then `fsync` THE FILE       → the bytes are on the platter
@@ -58,7 +58,7 @@ class StateCorrupt(Exception):
 
     A DISTINCT condition from "the file is absent", and the distinction is load-bearing: absent
     means "no state yet, a fresh start is fine", corrupt means "there was state and we cannot read
-    it" — i.e. CANNOT-VERIFY, which `bot/runner/reconcile.py` establishes must never resolve to
+    it" — i.e. CANNOT-VERIFY, which `bot/core/qty_parse.py` establishes must never resolve to
     "we're flat". Collapsing the two is how a crashed writer becomes a clean-looking startup.
     """
 

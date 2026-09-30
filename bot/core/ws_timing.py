@@ -19,7 +19,7 @@ Design constraints (see the diagnostic request + CLAUDE.md):
     are buffered and flushed periodically / 1-in-N sampled), so the measurement does
     not slow the loop it measures.
   • Writes ONLY logs/ws_loop_timing.csv — a SEPARATE diagnostic file, hard-barred
-    (mirroring scripts/settlement_capture.assert_safe_output) from clobbering any
+    from clobbering any
     existing log, backtest, or loss-cap file.
   • Zero behaviour change: this records what was true; it never feeds a gate, sizer,
     fire decision, staleness check, or DRY_RUN. Detection/cache logic is byte-for-byte

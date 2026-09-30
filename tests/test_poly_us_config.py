@@ -10,19 +10,6 @@ def _reload_config(monkeypatch, **env):
     return importlib.reload(config)
 
 
-def test_poly_venue_defaults_to_global(monkeypatch):
-    # Assert the code-level default, isolated from any ambient/.env POLY_VENUE
-    # (reload re-runs load_dotenv, which would re-inject a .env value).
-    import bot.core.config as config
-    monkeypatch.delenv("POLY_VENUE", raising=False)
-    assert config._optional("POLY_VENUE", "global").lower() == "global"
-
-
-def test_poly_venue_reads_us(monkeypatch):
-    config = _reload_config(monkeypatch, POLY_VENUE="us")
-    assert config.POLY_VENUE == "us"
-
-
 def test_poly_us_credentials_read_from_env(monkeypatch):
     config = _reload_config(
         monkeypatch,

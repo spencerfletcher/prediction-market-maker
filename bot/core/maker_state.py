@@ -11,7 +11,7 @@ when it counts. Two consequences shape everything below:
      the order is sent, because the uncoverable window is "sent, then died before the response
      arrived".
   2. **Recovery is a different process.** `assess_recovery` is a pure function over
-     (durable state, venue orders, venue positions) and `scripts/maker_recover.py` runs it.
+     (durable state, venue orders, venue positions) and `scripts/poly_live_mm.py` runs it at start.
 
 The `clean_exit` flag is written PESSIMISTICALLY: `begin_run` sets it False, `end_run` sets it
 True. A crash therefore leaves the correct value on disk *by doing nothing*, which is the only
@@ -20,9 +20,9 @@ behaviour SIGKILL reliably permits. Never invert this.
 TWO RULES GOVERN THE RECOVERY DECISION
 ──────────────────────────────────────
 **Cannot-verify is not flat** — a venue read that fails is `None` here and always refuses; an empty
-list means confirmed-flat and is allowed to start. Never collapse those two (`bot/runner/
-reconcile.py`'s Kalshi half returned `[]` on an unparsed response for a month and so reported
-"confirmed flat" every poll while we held positions).
+list means confirmed-flat and is allowed to start. Never collapse those two (`bot/core/qty_parse.py`
+owns the rule: an unparsed response returning `[]` reports "confirmed flat" while positions are
+held).
 
 **Cancelling is safe, flattening is not.** A cancel only removes exposure, so even an
 unattributable resting order is listed for automatic cancellation — including under a `refuse`. A
@@ -67,14 +67,15 @@ _DUST = CENTICENT
 _ONE = Decimal("1")
 _DUST_AGGREGATE_LIMIT_USD = Decimal("5")
 
-# ⛔ OWN OFF-SLATE RESIDUAL: CARRIED, NOT REFUSED [operator decision 2026-09-03]. When the durable
+# ⛔ OWN OFF-SLATE RESIDUAL: CARRIED, NOT REFUSED. When the durable
 # belief EQUALS the venue's answer — sign and quantity, Decimal-exact — nothing is in dispute, so
 # the start proceeds and the book is CARRIED: unmanaged by the new run (never quoted, never
 # flattened) and left in the lane's durable record so the next teardown's carve-out /
 # `settled_pending` pricing books it. A DISAGREEMENT still refuses `own_position_off_slate`.
 #
 # Σ|qty| over off-slate dust + carried is the worst-case dollars (a contract settles in [0, 1]).
-# The ceiling stops residue the size of the whole account, never a night's leftovers.
+# The ceiling stops only residue the size of the whole account, never a night's alt-book
+# leftovers (a <n> ceiling ended an evening 3 h early on finished-game residue).
 OWN_OFFSLATE_CARRY_LIMIT_USD = Decimal("1")  # placeholder — production value withheld
 
 
@@ -129,23 +130,10 @@ class PriorRunUnresolved(Exception):
     """A previous run died holding orders and nothing has resolved it yet.
 
     Raised by `begin_run` so a fresh run cannot erase the crash record it needs. The maker catches
-    this and refuses to start, pointing at the VENUE-APPROPRIATE remedy (`scripts/maker_recover.py`
-    for a Kalshi record; `scripts/poly_cancel` + `scripts/poly_close` for a Poly one — the tool is
-    Kalshi-only), branched on `poly_names`.
+    this and refuses to start, pointing at the VENUE-APPROPRIATE remedy (the archived Kalshi maker's
+    branch for a Kalshi record; `scripts/poly_cancel` + `scripts/poly_close` for a Poly one),
+    branched on `poly_names`.
     """
-
-
-class LegacyStateUnclassifiable(Exception):
-    """The shared-file record's run_id matches no venue prefix — refuse, never guess.
-
-    Guessing routes a crash record to the wrong venue's tooling, which is the exact
-    certified-false-clean failure the venue split exists to end."""
-
-
-class LegacyStateLive(Exception):
-    """The shared-file record's process appears ALIVE — migrating underneath it would split one
-    run's writes across two files. If you are certain no maker is running, the pid has been
-    recycled: resolve the crash record first (cancel its strays on the venue), then retry."""
 
 
 # ── the per-venue state-path split (TODO ) ────────────────────────
@@ -153,7 +141,7 @@ class LegacyStateLive(Exception):
 # heuristics are defense-in-depth, not the primary discriminator.
 
 VENUES = ("kalshi", "poly")
-# The Poly maker stamps `polymm-…` (old `polymm-<ts>-<hex>` and the 2026-07-31 mode-stamped
+# The Poly maker stamps `polymm-…` (`polymm-<ts>-<hex>` or mode-stamped
 # `polymm-<mode>-<ts>-<hex>`); the Kalshi maker's documented mode stamp is `real-`/`dry-`.
 _RUN_ID_PREFIXES = {"polymm-": "poly", "real-": "kalshi", "dry-": "kalshi"}
 
@@ -174,8 +162,7 @@ def venue_of_run_id(run_id: str) -> str | None:
 def _pid_alive(pid: int) -> bool:
     """Could `pid` be a LIVE MAKER OF OURS? Makers run as this user, so a pid we lack
     permission to signal is some OTHER user's process — a recycled pid, not our maker
-    (mapping PermissionError→True froze adoption forever on any record whose dead pid was
-    recycled to a root/systemd process, pid 1 included)."""
+    (a recycled dead pid can belong to a root/systemd process, pid 1 included)."""
     if pid <= 0:
         return False
     try:
@@ -185,70 +172,27 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _maybe_adopt_legacy(venue: str, base: str, vpath: str) -> None:
-    """One-time migration of the shared legacy file into this venue's file.
+def refuse_legacy_state(base_path: str | None = None, venue: str = "poly") -> None:
+    """Refuse to start while the retired shared `maker_state.json` exists.
 
-    Runs only while the venue file does NOT exist. A corrupt legacy raises StateCorrupt (the
-    SIGKILL-mid-write artefact must never read as "nothing to migrate"); an unclassifiable
-    run_id refuses; a record whose pid is alive with no clean exit refuses (a live maker is
-    still writing it). The other venue's record is left in place for its own store to adopt.
-    On adoption the ledger rides along wholesale and the legacy is RENAMED (evidence
-    preserved), never deleted."""
-    if os.path.exists(vpath):
-        # Crash-window repair: a crash between the venue-file write and the legacy rename leaves
-        # BOTH readable with the same record — opswatch then double-reports it and maker_recover's
-        # legacy fallback re-sees a migrated record. Finish the rename.
-        # NO pid check here ON PURPOSE: equal run_ids in both files can only be produced by an
-        # adopting process that died between its write and its rename, and a pid check would
-        # reintroduce the recycled-pid deadlock. The equality guard does the real work.
-        if os.path.exists(base):
-            try:
-                v_raw = durable.read_json_strict(vpath)
-                b_raw = durable.read_json_strict(base)
-            except durable.StateCorrupt:
-                return                      # surfaced by the corrupt-handling paths, not here
-            # v2-aware [review nit 1]: once the venue file is v2 its run_id lives in lanes.main,
-            # so a top-level read is None and the repair never fires — the legacy file then
-            # lingers, double-reported by opswatch forever.
-            v_run = (v_raw.get("run_id") if isinstance(v_raw, dict) else None)
-            if v_run is None and _is_v2(v_raw):
-                v_run = (v_raw["lanes"].get(DEFAULT_LANE) or {}).get("run_id")
-            if (isinstance(b_raw, dict) and v_run and v_run == b_raw.get("run_id")):
-                dest = f"{base}.migrated-{int(time.time())}"
-                os.replace(base, dest)
-                log.info(f"maker_state: finished interrupted adoption — {base} → {dest}")
-        return
+    It is no longer migrated; a stray restore must never sit beside the live ledger unnoticed,
+    and when it is the ONLY ledger it must not be discarded either. Absent (the normal case)
+    costs one `os.path.exists`."""
+    base = base_path or DEFAULT_PATH
     if not os.path.exists(base):
         return
-    raw = durable.read_json_strict(base)
-    if not isinstance(raw, dict) or not raw:
-        return
-    owner = venue_of_run_id(str(raw.get("run_id") or ""))
-    if owner is None:
-        raise LegacyStateUnclassifiable(
-            f"{base}: run_id {raw.get('run_id')!r} matches no venue prefix "
-            f"({sorted(_RUN_ID_PREFIXES)}) — refusing to migrate it by guesswork. Inspect the "
-            f"record and move it to {venue_path(base, 'poly')} or "
-            f"{venue_path(base, 'kalshi')} by hand.")
-    if owner != venue:
-        return
-    pid = int(raw.get("pid") or 0)
-    if _pid_alive(pid) and not bool(raw.get("clean_exit")):
-        raise LegacyStateLive(
-            f"{base}: record {raw.get('run_id')!r} (pid {pid}) appears to belong to a maker "
-            f"that is STILL RUNNING — refusing to migrate underneath it. If you are CERTAIN "
-            f"no maker is running, the pid was recycled: resolve the crash on the venue "
-            f"(cancel its strays), then move the file to {vpath} by hand — retrying alone "
-            f"hits this same check until that pid dies.")
-    durable.write_json_durable(vpath, raw)
-    dest = f"{base}.migrated-{int(time.time())}"
-    os.replace(base, dest)
-    log.info(f"maker_state: adopted legacy {base} (run {raw.get('run_id')!r}) into {vpath}; "
-             f"legacy preserved as {dest}")
+    venue_file = venue_path(base, venue)
+    if os.path.exists(venue_file):
+        remedy = "inspect it, then move it out of logs/ by hand"
+    else:
+        remedy = f"it holds the only ledger — inspect it, then move it to {venue_file} by hand"
+    raise SystemExit(
+        f"REFUSING to start — unsupported legacy maker state file present: {base}. "
+        f"Remedy: {remedy}.")
 
 
-# ── lanes: one SHARED per-venue ledger, multiple concurrent runs [2026-08-12, operator-chosen
-#    over per-process files so the loss ratchet stays ACCOUNT-WIDE] ─────────────────────────────
+# ── lanes: one SHARED per-venue ledger, multiple concurrent runs (not per-process files, so
+#    the loss ratchet stays ACCOUNT-WIDE) ─────────────────────────────────────────────────────
 #
 # Schema v2: `{"schema": 2, "lanes": {"main": <record>, "park": <record>, …}}`. A legacy flat
 # record reads as `lanes = {"main": <record>}` and is rewritten as v2 on the first mutation. Each
@@ -362,6 +306,11 @@ def load_all_lanes(path: str | None = None) -> dict[str, "MakerState"]:
 #: not grow forever. ⛔ Applies to RESOLVED rows only — an open row is kept at any age.
 RESOLVED_ROW_TTL_S = 14 * 24 * 3600.0
 
+#: The ONE `record_open_reason` a venue read can answer [review B1]: the sweep/verify could not
+#: confirm nothing is RESTING, and open orders are exactly what `poly_cert_reconcile` reads. Every other
+#: reason — and an UNSTAMPED record, which may be a pre-marker C8 — refuses.
+CLOSABLE_OPEN_REASON = "sweep_unverified"
+
 
 def _carry_unresolved(raw: Any, now: float | None = None) -> dict[str, dict]:
     """The unresolved-exposure map `begin_run` carries into the new run: every OPEN row, plus
@@ -426,7 +375,7 @@ def account_loss(path: str | None = None, *, overall: bool = False) -> Decimal:
     only.
 
     `overall=True` sums `overall_loss_to_date` instead — price + realized rebate, the axis the
-    cap enforces [AMENDMENT 30]. The default stays PRICE-ONLY: existing readers report the price
+    cap enforces. The default stays PRICE-ONLY: existing readers report the price
     channel and must keep reporting it."""
     return sum(((s.overall_loss_to_date if overall else s.loss_to_date)
                 for s in load_all_lanes(path).values()), _ZERO)
@@ -436,8 +385,7 @@ def venue_account_loss(venue: str, base_path: str | None = None, *,
                        overall: bool = False) -> Decimal:
     """Account-wide loss for a venue, with the LEGACY fallback: if the venue file does not
     exist yet but the legacy shared file classifies to this venue, ITS loss counts — otherwise
-    a park lane launched before the first adoption prices its budget off a $0 ledger while a
-    real carried loss sits in the legacy file."""
+    a budget read prices off a $0 ledger while a real carried loss sits in the legacy file."""
     base = base_path or DEFAULT_PATH
     vpath = venue_path(base, venue)
     if os.path.exists(vpath):
@@ -557,7 +505,7 @@ def live_sibling_lanes(path: str | None, own_lane: str) -> dict[str, "MakerState
 
 def store_for_venue(venue: str, base_path: str | None = None,
                     lane: str = DEFAULT_LANE) -> "MakerStateStore":
-    """This venue's own store, adopting the legacy shared file once if it belongs here.
+    """This venue's own store.
 
     ⛔ EVERY maker/tool must come through here (or `load_state_for_venue`) rather than opening
     `MAKER_STATE_FILE` directly — the shared path is how a Kalshi start reset a Poly record's
@@ -565,9 +513,7 @@ def store_for_venue(venue: str, base_path: str | None = None,
     if venue not in VENUES:
         raise ValueError(f"unknown venue {venue!r}")
     base = base_path or DEFAULT_PATH
-    vpath = venue_path(base, venue)
-    _maybe_adopt_legacy(venue, base, vpath)
-    return MakerStateStore(path=vpath, lane=lane)
+    return MakerStateStore(path=venue_path(base, venue), lane=lane)
 
 
 def load_state_for_venue(venue: str, base_path: str | None = None,
@@ -619,8 +565,8 @@ class MakerState:
     realized_pnl: Decimal                # signed; PRICE CHANNEL ONLY (+ booked settlements)
     loss_cap: Decimal                    # 0 = disabled, and it binds on OVERALL (see below)
     exit_status: str | None = None
-    # WHY the crash record was left open, written by the maker's own teardown branches
-    #. Two open records look identical from a venue read and
+    # WHY the crash record was left open, written by the maker's own teardown branches.
+    # Two open records look identical from a venue read and
     # must NOT be closed by the same evidence:
     #   "sweep_unverified"      — the sweep/verify could not confirm nothing is RESTING. A venue
     #                             read showing zero orders IS the answer, so it is closable by
@@ -632,8 +578,8 @@ class MakerState:
     # `""` = a record written before this marker existed (or a clean one): treated as unknown,
     # which refuses the same way `unreconciled_realized` does unless the operator arms it.
     record_open_reason: str = ""
-    # REALIZED REBATE, its own field beside `realized_pnl` and never folded into it
-    # [AMENDMENT 30, 2026-09-08]. Every reader of `realized_pnl` means the PRICE channel by it and
+    # REALIZED REBATE, its own field beside `realized_pnl` and never folded into it.
+    # Every reader of `realized_pnl` means the PRICE channel by it and
     # keeps meaning that; the cap reads `overall_realized`. The value is the venue's own per-fill
     # commission read-back (`commission_order_total`, last-per-order, sign-flipped), NEVER the
     # modelled `predicted_rebate_on_cum` — a modelled credit would buy real loss budget.
@@ -681,7 +627,7 @@ class MakerState:
     # ⛔ NOT `run_id`. A carried position keeps its basis in the run that last traded it, and a
     # record survives any number of later runs — replaying THIS run's fills for a book this run
     # never touched returns "no fills replayed", the carry is refused, and the recovery gate
-    # stops the evening over a position that was always carryable (a probe evening).
+    # stops the evening over a position that was always carryable.
     # Written by `begin_run` from the PRIOR record (its own entry if it had one, else its
     # run_id) and carried forward untouched; pre-fix records have no entry and are resolved
     # from the fills tape by `venue_close.carried_basis_run`.
@@ -695,6 +641,14 @@ class MakerState:
     # inside the recorded reach) and an explicit operator acceptance of the carry. Schema in
     # the private design notes § maker_state_poly.json.
     operator_unresolved_exposure: dict[str, dict] = dataclasses.field(default_factory=dict)
+    # The FEED-QUARANTINE record the private design notes. Written at
+    # ENTRY, not at teardown: a SIGKILLed quarantined child must not leave an open record with
+    # no reason, and `record_open_reason = "quarantined"` is what tells the next tool that its
+    # REALIZED LEDGER may be incomplete — a stronger unknown than `sweep_unverified`, and
+    # deliberately NOT in any closable-reason set. Keys: cause, entered_ts, books,
+    # cancel_status, unconfirmed, quarantined_s, escalated.
+    # ⛔ ABSENT ⇒ NOT QUARANTINED. An unknown value is never read as custody.
+    quarantine: dict = dataclasses.field(default_factory=dict)
     # slug → the last TWO-SIDED touch seen on that book, `(bid, ask, ts)` [continuous maker P1b].
     # ⛔ A PRICE MEMORY, NOT A POSITION: it exists so a pinned non-sports seat whose book went
     # EMPTY can be re-seeded at the prices the market last showed, across a restart. Written only
@@ -710,6 +664,13 @@ class MakerState:
     recovery_attempts: int = 0
     recovery_last: dict[str, Any] = dataclasses.field(default_factory=dict)
     recovery_escalated_ts: float | None = None
+    # REWARD-OWN-SHARE UNKNOWN-SEND EVIDENCE, per run (`begin_run` writes
+    # 0/False; ABSENT = a pre-REWARD-OWN-SHARE record, never read as "no unknown sends"). `unknown_sends` counts
+    # creates that raised without a venue 4xx; REWARD-OWN-SHARE requires it to equal the run's `send_unknown`
+    # tape rows. `order_event_tape_incomplete` latches on the first failed order-tape write.
+    # Either check failing rejects the WHOLE run: a run-wide counter cannot localize the gap.
+    unknown_sends: int | None = None
+    order_event_tape_incomplete: bool | None = None
 
     @property
     def operator_unresolved_open(self) -> dict[str, dict]:
@@ -733,7 +694,7 @@ class MakerState:
     @property
     def loss_to_date(self) -> Decimal:
         """PRICE-CHANNEL realized LOSS, floored at zero. A profitable run does not earn extra
-        budget. ⛔ NOT what the cap compares against since Amendment 30 — `overall_loss_to_date`
+        budget. ⛔ NOT what the cap compares against — `overall_loss_to_date`
         is. Left price-only on purpose: every existing reader (metrics_tracker, opswatch,
         poly_lane_close, the account ratchet) means the price channel by it."""
         return max(_ZERO, -self.realized_pnl)
@@ -758,16 +719,16 @@ class MakerState:
 
     @property
     def cap_breached(self) -> bool:
-        """⛔ THE CAP BINDS ON OVERALL [operator-decided]. A trip once fired on price alone with the run's
-realized rebates unseen. Rewards excluded."""
+        """⛔ THE CAP BINDS ON OVERALL (price + realized rebate); a price-only cap trips with
+        the run's realized rebates unseen. Rewards excluded."""
         return self.loss_cap > _ZERO and self.overall_loss_to_date > self.loss_cap
 
 
 def cap_line(state: "MakerState") -> str:
     """The ONE labelled rendering of the cap's three numbers, for every operator line that names
     it (the launch refusal, the sibling-lane refusal, the engine's halt, the banner). Both
-    channels are always shown: a run read as "losing" on price alone had its rebates unseen, and
-    the enforced number is the OVERALL one."""
+    channels are always shown: a run can read as "losing" on price alone with its rebates
+    unseen, and the enforced number is the OVERALL one."""
     reb = ("UNKNOWN-pre-fix" if state.rebate_realized is None
            else f"{state.rebate_realized:+}")
     return (f"price-channel {state.realized_pnl:+} · rebate {reb} · "
@@ -803,7 +764,7 @@ def poly_names(state: MakerState) -> tuple[str, ...]:
 
     Poly slugs carry lowercase; Kalshi tickers never do. ONE copy on purpose: this heuristic gates
     three venue-branched operator remedies (begin_run's refusal, opswatch's problem strings,
-    maker_recover's certification guard)."""
+    `scripts/poly_cert_reconcile.py --recover-orders`)."""
     names = set(state.tickers) | set(state.inventory) | {
         str(o.get("ticker") or "") for o in state.orders.values()}
     return tuple(sorted(n for n in names if n and any(ch.islower() for ch in str(n))))
@@ -817,8 +778,8 @@ def unresolved_prior_message(prior: MakerState, path: str) -> str:
     spelling of it (`scripts/poly_night.probe_ledger_findings`, the probe lane's phase-0b read
     of this very record). The predicate stays in `begin_run`; this is only the words.
     """
-    # The remedy is VENUE-SPECIFIC and this module serves both makers. Naming
-    # `scripts.maker_recover` to a POLY operator sends them to a Kalshi-only tool; the
+    # The remedy is VENUE-SPECIFIC and this module serves both venues' records. Naming the
+    # Kalshi remedy to a POLY operator sends them to the wrong venue's tool; the
     # heuristic lives ONCE in `poly_names`.
     is_poly = bool(poly_names(prior))
     # ⚠️ This message has NO refused-count context (the record does not say WHY the
@@ -836,11 +797,8 @@ def unresolved_prior_message(prior: MakerState, path: str) -> str:
         "Then CLOSE THE RECORD from that venue read — the reconcile tool (see the operator runbook) for run "
         f"{prior.run_id} reads the lane's open "
         "orders and, on zero resting, records the exit while KEEPING the loss ledger "
-        "and the carries' basis. "
-        "Do NOT use the Kalshi recovery tool — it is "
-        "Kalshi-only and reads the wrong venue." if is_poly else
-        "the Kalshi recovery tool (see the operator runbook) "
-        "with its arming flag")
+        "and the carries' basis." if is_poly else
+        "the Kalshi maker is archived; its recovery tool lives with it")
     return (
         f"the previous maker run {prior.run_id!r} never recorded an exit and left "
         f"{prior.maybe_live_orders} order(s) that may still be RESTING on the venue. "
@@ -868,7 +826,7 @@ def _to_state(raw: Mapping[str, Any]) -> MakerState:
         inventory={k: v for k, v in inv.items() if _is_real(v)},
         realized_pnl=_dec(raw.get("realized_pnl")),
         loss_cap=_dec(raw.get("loss_cap")),
-        # ⛔ ABSENCE IS MEANINGFUL: a pre-Amendment-30 file has no field, which is UNKNOWN, not 0.
+        # ⛔ ABSENCE IS MEANINGFUL: a pre-fix file has no field, which is UNKNOWN, not 0.
         rebate_realized=(_dec(raw.get("rebate_realized"))
                          if raw.get("rebate_realized") is not None else None),
         exit_status=raw.get("exit_status"),
@@ -884,15 +842,23 @@ def _to_state(raw: Mapping[str, Any]) -> MakerState:
                            if _is_real(_dec(v))},
         carried_basis_run={str(k): str(v)
                            for k, v in (raw.get("carried_basis_run") or {}).items() if v},
-        # Absent on every pre- record — {} is "nothing unresolved", which is
+        # Absent on an older record — {} is "nothing unresolved", which is
         # what a file written before the section existed actually means.
         operator_unresolved_exposure={str(k): dict(v)
                              for k, v in (raw.get("operator_unresolved_exposure") or {}).items()
                              if isinstance(v, Mapping)},
+        # ⛔ ABSENT / UNKNOWN SHAPE ⇒ `{}` ⇒ NOT quarantined. Never read as custody.
+        quarantine=(dict(raw.get("quarantine"))
+                    if isinstance(raw.get("quarantine"), Mapping) else {}),
         recovery_attempts=int(raw.get("recovery_attempts") or 0),
         recovery_last=dict(raw.get("recovery_last") or {}),
         recovery_escalated_ts=(float(raw["recovery_escalated_ts"])
                                if raw.get("recovery_escalated_ts") is not None else None),
+        unknown_sends=(int(raw["unknown_sends"])
+                       if raw.get("unknown_sends") is not None else None),
+        order_event_tape_incomplete=(bool(raw["order_event_tape_incomplete"])
+                                     if raw.get("order_event_tape_incomplete") is not None
+                                     else None),
     )
 
 
@@ -940,7 +906,7 @@ def _touch_map(raw: Any) -> dict[str, tuple[Decimal, Decimal, float]]:
         except (TypeError, ValueError, ArithmeticError):
             continue
         # ⛔ A PROBABILITY, STRICTLY INSIDE (0, 1), AND A TIMESTAMP THAT IS NOT IN THE FUTURE
-        #. These are prices a seat will POST at, so every
+        # These are prices a seat will POST at, so every
         # implausible row is dropped rather than clamped: 0 or 1 is a resolved book, >1 is a
         # cents/dollars unit error, and a future stamp is a clock jump that would keep a stale
         # touch inside the maker's age bound for as long as the skew lasts.
@@ -988,6 +954,12 @@ def load_state(path: str | None = None, lane: str = DEFAULT_LANE) -> MakerState 
     return _to_state(rec) if rec else None
 
 
+def _is_parked_row(row: Any, slug: str, run_id: str) -> bool:
+    """A `closed_unpriced` row is `(slug, run_id)`; a legacy row without `run_id` reads as ""."""
+    return (isinstance(row, Mapping) and str(row.get("slug")) == str(slug)
+            and str(row.get("run_id") or "") == str(run_id))
+
+
 class MakerStateStore:
     """The writer, bound to ONE LANE of the file. Every mutation is a durable write — there is
     no `flush()` to forget. `_raw` is this lane's record only; `_write()` merges it into the
@@ -1007,7 +979,7 @@ class MakerStateStore:
             # `state_corrupt` and refuse; overwriting it with a fresh run would erase the evidence
             # of the crash that produced it.
             log.error(f"maker_state: existing {self.path} is CORRUPT ({exc}) — refusing to "
-                      f"overwrite; run the Kalshi recovery tool (see the operator runbook) before starting.")
+                      f"overwrite; preserve it and restore the last good copy (see the operator runbook); never delete or hand-edit.")
             raise
 
     # ── run lifecycle ────────────────────────────────────────────────────────────────────────
@@ -1070,7 +1042,7 @@ class MakerStateStore:
                           **{str(k): str(_dec(v)) for k, v in inventory.items()
                              if _is_real(_dec(v))}},
             "realized_pnl": str(_dec(self._raw.get("realized_pnl"))),
-            # ⛔ CARRIED FORWARD ONLY IF IT EXISTS [AMENDMENT 30]. The cap is a lifetime ratchet
+            # ⛔ CARRIED FORWARD ONLY IF IT EXISTS. The cap is a lifetime ratchet
             # on OVERALL, so the realized rebate ratchets with the price channel — but writing
             # "0" onto a pre-fix record would convert UNKNOWN into a claim that the prior runs
             # earned nothing, which is a credit-side guess. Absent stays absent.
@@ -1100,6 +1072,15 @@ class MakerStateStore:
             # and the file is read on every launch. An OPEN row is never pruned at any age.
             "operator_unresolved_exposure": _carry_unresolved(
                 self._raw.get("operator_unresolved_exposure")),
+            # ⛔ CARRIED FORWARD VERBATIM: parked rows are owed money and booked rows are the
+            # double-book guard. A relaunch is not a resolution. Absent stays absent.
+            # `closed_from` is the lane-close archive pointer, carried the same way.
+            **{k: self._raw[k] for k in ("settled_pending", "closed_unpriced",
+                                         "settlements", "hand_closes", "closed_from")
+               if k in self._raw},
+            # REWARD-OWN-SHARE evidence is PER RUN: reset here, never carried.
+            "unknown_sends": 0,
+            "order_event_tape_incomplete": False,
         }
         self._write()
 
@@ -1110,7 +1091,7 @@ class MakerStateStore:
         self._write()
 
     def set_record_open_reason(self, reason: str) -> None:
-        """Stamp WHY this teardown is leaving the record open [review B1].
+        """Stamp WHY this teardown is leaving the record open.
 
         ⛔ THE ONLY DISCRIMINATOR THE NEXT TOOL HAS. `unreconciled_realized` and
         `sweep_unverified` are indistinguishable from a venue read (both read flat), and only the
@@ -1119,6 +1100,18 @@ class MakerStateStore:
         place.
         """
         self._raw["record_open_reason"] = str(reason)
+        self._write()
+
+    def set_quarantine(self, **fields: object) -> None:
+        """Stamp the feed-quarantine record [ws_quarantine_2026-09-20 §7.2].
+
+        MERGES: the custody loop re-stamps `quarantined_s` and the cancellation status every
+        tick, and a partial write must not drop the entry timestamp or the cause the operator
+        page is keyed on. `set_quarantine()` with no fields is a no-op re-write, not a clear.
+        """
+        rec = dict(self._raw.get("quarantine") or {})
+        rec.update({str(k): v for k, v in fields.items()})
+        self._raw["quarantine"] = rec
         self._write()
 
     def note_recovery_attempt(self, *, expect_run_id: str, answered: bool, outcome: str,
@@ -1160,8 +1153,8 @@ class MakerStateStore:
 
         Why: a teardown whose sweep/verify hit venue 503s never reaches
         `end_run`, so the record keeps `clean_exit=False` and its order intents — and `begin_run`
-        then refuses every later launch. The only remedy that existed was deleting the state file,
-        which also discards the lifetime loss ledger and the carries' basis records. This closes
+        then refuses every later launch. The alternative remedy is deleting the state file, which
+        also discards the lifetime loss ledger and the carries' basis records. This closes
         the LIFECYCLE ONLY: `orders` → {} plus exactly what `end_run` writes. Inventory, carried
         basis, settled/unpriced rows, realized, rebate, loss cap, adverse counters, the
         unresolved-exposure handoff and the slate are UNTOUCHED — the next launch picks the
@@ -1189,7 +1182,7 @@ class MakerStateStore:
                 f"lane {self.lane!r}: record {prior.run_id!r} (pid {prior.pid}) belongs to a "
                 f"maker that appears to be STILL RUNNING — two processes must not share a "
                 f"lane. Stop that process first, or wait for its teardown.")
-        # ⛔ ONE WRITE, RE-CHECKED INSIDE THE LOCK [review C2]. The preconditions above were read
+        # ⛔ ONE WRITE, RE-CHECKED INSIDE THE LOCK. The preconditions above were read
         # before the caller's venue round-trip; `_write(guard=…)` is the last point at which a
         # sibling that went live meanwhile can still stop us. Same two lines `end_run` writes,
         # because `end_run` takes no guard.
@@ -1252,6 +1245,17 @@ class MakerStateStore:
                     break
             else:
                 return
+        self._write()
+
+    def note_unknown_send(self) -> None:
+        """REWARD-OWN-SHARE: a create raised without a venue 4xx. The intent is KEPT (not cleared) and this
+        count rides the same write, so the file never holds the intent without its count."""
+        self._raw["unknown_sends"] = int(self._raw.get("unknown_sends") or 0) + 1
+        self._write()
+
+    def latch_order_event_tape_incomplete(self) -> None:
+        """REWARD-OWN-SHARE: an order-event tape write failed this run. Never unlatched within the run."""
+        self._raw["order_event_tape_incomplete"] = True
         self._write()
 
     # ── inventory + P&L ──────────────────────────────────────────────────────────────────────
@@ -1374,7 +1378,7 @@ class MakerStateStore:
         self._raw["adverse_ban_until"] = {str(k): float(v) for k, v in ban_until.items()}
         self._write()
 
-    # ── unresolved exposure ─────────────────────────────────────────────
+    # ── unresolved exposure ─────────────────────────────────────────────────────────────────
 
     def record_operator_unresolved_exposure(self, slug: str, *, run_id: str, qty: Decimal,
                                    venue_verified: bool, orders: str, reason: str,
@@ -1415,7 +1419,7 @@ class MakerStateStore:
             "reach": None if reach is None else str(_dec(reach)),
             "recovery_cmd": str(recovery_cmd),
             "resolved": None,
-            # the re-record is the one legitimate rewrite of
+            # The re-record is the one legitimate rewrite of
             # qty/recovery_cmd; the fresh-read history survives it.
             **({} if is_new else {"corrections": list(prior.get("corrections") or [])}),
         }
@@ -1501,7 +1505,7 @@ class MakerStateStore:
 
     def add_rebate(self, delta: Decimal) -> Decimal:
         """Fold a REALIZED rebate delta (signed; positive = credit received) into the durable
-        `rebate_realized` [AMENDMENT 30]. Caller supplies the VENUE's commission read-back only;
+        `rebate_realized`. Caller supplies the VENUE's commission read-back only;
         a fill whose read-back is missing books nothing, so it contributes 0."""
         total = _dec(self._raw.get("rebate_realized")) + _dec(delta)
         self._raw["rebate_realized"] = str(total)
@@ -1546,7 +1550,7 @@ class MakerStateStore:
             "run_id": snap.run_id,
             "realized_pnl": str(snap.realized_pnl),
             "loss_to_date": str(snap.loss_to_date),
-            # Archived beside the price channel, never inside it [AMENDMENT 30].
+            # Archived beside the price channel, never inside it.
             "rebate_realized": ("" if snap.rebate_realized is None
                                 else str(snap.rebate_realized)),
             "overall_realized": str(snap.overall_realized),
@@ -1556,8 +1560,7 @@ class MakerStateStore:
         }
         record["iso"] = datetime.fromtimestamp(
             record["closed_ts"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # ⛔ ACCEPTING THE VENUE LEDGER AS TRUTH for money this record cannot price [operator
-        # decision 2026-09-04]. The parked rows are MOVED, not copied: a book that stays in
+        # ⛔ ACCEPTING THE VENUE LEDGER AS TRUTH for money this record cannot price. The parked rows are MOVED, not copied: a book that stays in
         # `closed_unpriced` after its lane is closed is a claim on a ledger that no longer carries
         # the loss it belongs beside. `poly_lane_close --accept-unpriced` has already checked that
         # the operator named EVERY parked book.
@@ -1568,6 +1571,7 @@ class MakerStateStore:
                 note = str(row.get("reason") or row.get("status") or "")
                 record["unpriced_closes"].append({
                     "slug": str(row.get("slug") or ""),
+                    "run_id": str(row.get("run_id") or ""),
                     "qty": str(row.get("qty") if row.get("qty") is not None else ""),
                     "kind": kind,
                     "venue_ref": f"{venue_txns or '(no ledger named)'}: {note}" if note
@@ -1663,10 +1667,11 @@ class MakerStateStore:
 
         ⛔ `realized_pnl` DOES NOT MOVE HERE — parking is not booking. `add_hand_close` is the one
         method that folds a hand close, and a `basis_source != "run"` row is never auto-priced.
-        ⛔ IDEMPOTENT ON `slug` and it KEEPS THE FIRST ROW: a second row would double-price one close.
+        ⛔ IDEMPOTENT ON `(slug, run_id)` and it KEEPS THE FIRST ROW: a second row would
+        double-price one close. Another run's row on the same slug is another close, owed apart.
         """
         rows = list(self._raw.get("closed_unpriced") or [])
-        if any(isinstance(r, Mapping) and str(r.get("slug")) == str(slug) for r in rows):
+        if any(_is_parked_row(r, slug, run_id) for r in rows):
             return False
         now = time.time()
         rows.append({"slug": str(slug), "qty": str(_dec(qty)),
@@ -1688,16 +1693,16 @@ class MakerStateStore:
         self._write()
         return True
 
-    def clear_closed_unpriced(self, slug: str) -> bool:
-        """Drop a `closed_unpriced` row once `add_hand_close` has booked it. Removed?
+    def clear_closed_unpriced(self, slug: str, *, run_id: str) -> bool:
+        """Drop THIS RUN's `closed_unpriced` row once `add_hand_close` has booked it. Removed?
 
         ⛔ ONLY AFTER the fold has returned, book-then-clear — `add_hand_close` is idempotent on
         the event id, so a crash between the two leaves a row that re-books to False and clears
         on the next pass, while clear-then-book could lose the position from every channel.
+        ⛔ KEYED ON `(slug, run_id)`: an earlier run's row on the same slug is still owed.
         """
         rows = list(self._raw.get("closed_unpriced") or [])
-        kept = [r for r in rows
-                if not (isinstance(r, Mapping) and str(r.get("slug")) == str(slug))]
+        kept = [r for r in rows if not _is_parked_row(r, slug, run_id)]
         if len(kept) == len(rows):
             return False
         self._raw["closed_unpriced"] = kept
@@ -1753,9 +1758,8 @@ class MakerStateStore:
         """Book a SETTLEMENT into the durable ledger: (new realized total, booked?).
 
         The amount FOLDS INTO `realized_pnl` — the cap bounds REAL loss and a settlement is as real
-        as a fill — while the per-event record keeps the un-netted-buckets rule [risk audit
-        2026-08-24 §2.1: settlement never reached this ledger, so a resolved position's loss was
-        invisible to the cap].
+        as a fill (a settlement outside this ledger would be a loss invisible to the cap) — while the
+        per-event record keeps the un-netted-buckets rule.
 
         ⛔ IDEMPOTENT ON `event_id` (the venue's own identifier), and ⛔ NEVER a synthetic one — if
         the venue row carries no id the caller must refuse to book. A GAIN also folds; "profit earns
@@ -2062,7 +2066,7 @@ def _assess_scoped(state: MakerState | None, cancel: tuple[str, ...],
             unknown.append((ticker, qty))
             continue
         # `venue > known` is unknown exposure; `venue < known` is ordinary settlement/partial fill
-        # and is NOT escalated — the same one-directional call reconcile.py makes. ⛔ But the
+        # and is NOT escalated — the same one-directional call `assess_recovery` makes. ⛔ But the
         # shrink exemption applies only when the SIGNS AGREE: a venue −12 against a recorded +12
         # passes a magnitude-only check, and the record then describes the OPPOSITE of what the
         # venue holds — a basis that is fiction, exactly as unknown as no record at all.
@@ -2107,7 +2111,7 @@ def _assess_scoped(state: MakerState | None, cancel: tuple[str, ...],
 
 def apply_carry(plan: RecoveryPlan, carries: Mapping[str, Any],
                 venue_positions: Mapping[str, Any] | None) -> RecoveryPlan:
-    """CONTINUOUS OPERATION [operator-directed]: convert a `recover` plan whose ONLY cleanup is
+    """CONTINUOUS OPERATION: convert a `recover` plan whose ONLY cleanup is
     flattening positions the operator has EXPLICITLY DECLARED as carries into a start.
 
     Fail-closed on every mismatch, because a wrong carry is a wrong BASIS on real money:
@@ -2207,7 +2211,7 @@ def recorded_carries(
     venue_positions: Mapping[str, Any] | None,
     basis_of: Callable[[str, Decimal], tuple[Decimal | None, str]],
 ) -> tuple[dict[str, tuple[Decimal, Decimal]], list[str]]:
-    """RECORDED ON-SLATE CARRY [`--carry-recorded`, ].
+    """RECORDED ON-SLATE CARRY (`--carry-recorded`).
 
     The declaration a `--carry` makes — "this book is ours, at this quantity, at this basis" —
     DERIVED FROM THIS LANE'S OWN DURABLE RECORD instead of typed by the operator. Every such

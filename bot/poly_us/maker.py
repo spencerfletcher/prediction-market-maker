@@ -8,10 +8,10 @@ touch is not relied on. Poly pays `0.0125·p·(1−p)` per contract. Every const
 keep that credit reachable, and relaxing one does not "loosen a preference", it removes the term
 the design treats as the positive one.
 
-**A SEPARATE PROGRAM FROM `bot/kalshi/maker.py`, on purpose** — the venues differ in order
-semantics (an ask here is `BUY_SHORT`, priced in YES space, NOT the complement), fee sign, book
-transport and queue observability. Sharing it would mean a third set of `if venue ==` branches
-through the money path.
+**Shares nothing venue-specific with the Kalshi client layer, on purpose** — the venues differ
+in order semantics (an ask here is `BUY_SHORT`, priced in YES space, NOT the complement), fee
+sign, book transport and queue observability. Sharing would mean `if venue ==` branches through
+the money path.
 
 WHAT GATES REAL MONEY
 ─────────────────────
@@ -34,8 +34,8 @@ THE CYCLE, per market, every `--requote-s`
  5. poll fills; on a fill read the commission back and record it.
 
 ⛔ **CANCEL/REPLACE ONLY ON A PRICE CHANGE — THE DOMINANT VARIABLE, NOT A MICRO-OPTIMISATION.**
-An unchanged quote keeps its queue position; amending to reprice FORFEITS it. The design treats
-queue position as the dominant variable.
+An unchanged quote keeps its queue position; amending to reprice FORFEITS it. Measured on this
+venue: fills came only from the front of the queue; deep resting orders went unfilled.
 
 ⚠️ `post_only` IS A BACKSTOP, NOT A REJECTION SIGNAL. Poly documents that a would-match post-only
 order "will be rejected"; do not rely on that. Treat acceptance-and-rest as possible and never
@@ -45,12 +45,13 @@ WHAT THIS DOES NOT DO
 ─────────────────────
 It does not market-sell to flatten. Cancelling only removes exposure so it is automated;
 flattening moves money at a price something must choose, so a residual after the passive flatten
-window is REPORTED for an operator and left in the durable record for `scripts/maker_recover.py`
-(the `the private design notes` rule).
+window is REPORTED for an operator and left in the durable record for
+`scripts/poly_cert_reconcile.py --recover-orders` (the `the private design notes` rule).
 """
 from __future__ import annotations
 
 import asyncio
+import collections
 import csv
 import datetime as _dt
 import json
@@ -62,22 +63,47 @@ import random
 import time
 import uuid
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
-from typing import Any, Container, Iterable, Mapping, MutableMapping, Optional, Sequence
-
-from bot.core import durable, memguard, probe_config, probe_notify
+from decimal import Decimal, InvalidOperation
+from typing import (Any, Callable, Container, Iterable, Mapping, MutableMapping,
+                    Optional, Sequence)
+from bot.core import tape_paths
+from bot.core import alerts, durable, memguard, probe_config, probe_notify, tape_paths
 from bot.core.maintenance import in_maintenance_window
-from bot.core import venue_close
+from bot.core import venue_backoff, venue_budget, venue_close
 from bot.core.tape_paths import fold_paths, lane_tape_path
-from bot.core.maker_state import (DEFAULT_LANE, MakerStateStore, account_loss,
+from bot.core.maker_state import (DEFAULT_LANE, MakerStateStore, StateLocked, account_loss,
                                   cap_line, live_sibling_lanes)
 from bot.core.redact import safe_exc
 from bot.core.money import ONE as _ONE, ZERO as _ZERO, parse_wire
-from bot.core.safety import is_paused
+from bot.core.safety import (OPERATOR_ROLL_END_REASON, WS_BOUNCE_END_REASON,
+                            WS_FALLBACK_END_REASON, WS_GRACE_END_REASONS,
+                            abandon_requested, is_paused, operator_roll_permitted,
+                            operator_roll_skips_flatten)
 from bot.core.venue_time import iso_to_ts
 from bot.poly_us.client import (PolyUSClient, PreSendRefusal, parse_book_stats, touch_from_md,
                                 transact_age_s)
 from bot.poly_us.feed import RECONNECT_ON_REJECT_MIN_S
+from bot.poly_us.accounting import (  # noqa: F401 — re-exported
+    _ONE_CENT, _CENTS_PER_DOLLAR, REBATE_COEF, NEAREST_CENT_BOUNDARY, predicted_rebate,
+    rebate_rounds_to_zero, min_rebate_size, paid_rebate_cents, mark_pnl, fill_accounting,
+)
+from bot.poly_us.maker_schema import (  # noqa: F401 — re-exported
+    DEFAULT_QUOTE_CSV, DEFAULT_CYCLE_CSV, DEFAULT_FILL_CSV, DEFAULT_TTL_CSV, DEFAULT_ADVEXIT_CSV,
+    DEFAULT_ORDERS_CSV, DEFAULT_AUDIT_SHADOW_CSV, _QUOTE_HDR, _S0_COLS, _S0_CLOSURE, _AUDIT_COLS,
+    _S0B_COLS, _BS_COLS, _AUDIT_SHADOW_HDR, _CYCLE_HDR, _ORDERS_HDR, _FILL_HDR, _TTL_HDR,
+    _ADVEXIT_HDR, _SLATE_CHANGES_HDR,
+)
+from bot.poly_us.quote_policy import (  # noqa: F401 — re-exported
+    MIN_SIZE, HOLD, PLACE, CANCEL, REPLACE, gtd_stamp, size_refusal, parse_sizes, cap_contracts,
+    _reduce_only, sides_allowed, global_sides_allowed, quote_action, pick_quotes,
+    QUOTE_MODE_IMPROVE, QUOTE_MODE_JOIN, QUOTE_MODES, PARK_MIN_TICKS_OFF, park_price, qty_at_price,
+    _order_body, venue_order_id, lawful_reach,
+)
+
+try:  # guarded as bot/core/venue_backoff.py does; `isinstance(x, ())` is always False
+    from polymarket_us.errors import InternalServerError as _InternalServerError
+except ImportError:
+    _InternalServerError = ()  # type: ignore[assignment,misc]
 
 #: WS book-source freshness ceiling: a WS book whose transactTime content-age exceeds this at
 #: decision time is not trusted — the maker fresh-REST-re-reads that one book.
@@ -131,10 +157,28 @@ WS_REVERIFY_S = 600.0  # placeholder — production value withheld
 #: fresh gave every book 900 s of UNVERIFIED quoting per run and disarmed the only per-book
 #: freeze detector for exactly that window.
 WS_REVERIFY_MAX_PER_CYCLE = 2
+#: ⛔ MAKER BOOK SMOOTHER [`book_smoother=True`, default OFF]: EVERY maker `/book` send counts in
+#: ONE rolling WINDOW, hard ceiling MAX
+#: (priority classes first, no bypass); ORDINARY sends (stale re-read, audit, quote-pass guard REST
+#: arm) also keep a sub-limit MAX_ORDINARY inside it. /book measured clean at 24/min alone, banned
+#: at 48/min. Contract: poly_maker_design.md § MAKER BOOK SMOOTHER.
+BOOK_SMOOTH_MAX_SENDS = 4
+BOOK_SMOOTH_MAX_ORDINARY = 2
+BOOK_SMOOTH_WINDOW_S = 10.0
+#: A re-verify is ELIGIBLE this long before `ws_reverify_s`; the hard bound itself is unchanged.
+BOOK_SMOOTH_LEAD_S = 180.0
+#: The quote-tape statuses a smoother deferral writes (`_skip_market`), skip-class downstream.
+BS_SKIP_STATUSES = ("bs_deferred_stale", "bs_deferred_reverify", "bs_deferred_outage")
+#: `_ws_try_serve`'s smoother-DARK return (identity-checked): skip, never fall through to REST.
+_BS_DARK: tuple[dict, str, bool] = ({}, "bs_deferred", False)
+#: `_place(guard_witness=...)` not given: `_place` derives the witness itself (OFF path, unchanged).
+_WITNESS_UNSET: Any = object()
 #: Gap between the startup touch reads (`read_touches`), one cache-busted ORIGIN book read each.
-#: Only the books the WS cache cannot serve reach it (2026-09-14), so on a WS slate it is usually 0.
-#: ⛔ OBSERVED: an unpaced startup sweep drew a 429 before cycle 1; that observation establishes no
-#: limiter threshold. Cost is wall time only: the sweep quotes nothing and places nothing.
+#: Only the books the WS cache cannot serve reach it, so on a WS slate it is usually 0.
+#: ⛔ An unpaced startup sweep (29 reads in ~3 s) drew a 429 before cycle 1. This does not
+#: establish a limiter threshold. 2.5 s = 24/min is the pace flow-map's panel sweep runs at
+#: without a 429. Cost is wall time only: the
+#: sweep quotes nothing and places nothing, so a 30-book slate spends ~75 s of launch overhead.
 STARTUP_TOUCH_PACE_S = 5.0  # placeholder — production value withheld
 #: Verdicts from `_ws_rest_touch_compare` — the ONE place a ws-vs-REST touch disagreement is
 #: classified, shared by the §7-4 audit and the periodic re-verify.
@@ -155,10 +199,15 @@ WS_STALE_CACHE_DEAD_N = 3
 #: HALTS into the ordinary teardown. Fallback must never become steady state: REST for the full
 #: slate is the poll burst the WS feed exists to remove.
 WS_FALLBACK_WINDOW_S = 120.0
-#: The reduced set: ALL held-inventory books first (never dropped — an unquoted held book can't
-#: work down), then the slate in sorted order up to this many total. Sized to the REST-safe
-#: budget (~8–12 books/cycle at the deployed pace).
+#: FORCED-REST service cap for the reduced set, held books included: at
+#: most this many books per fallback cycle may need a forced REST read. A held book the ws cache
+#: still serves costs no read and takes no slot. Past the cap REST-needing held books ROTATE
+#: (never/oldest serviced this episode first, exposure tie-break). Sized to the REST-safe budget
+#: (~8–12 books/cycle at the deployed pace).
 WS_FALLBACK_MAX_BOOKS = 1  # placeholder — production value withheld
+#: An OMITTED book whose last fallback service (else the episode start) is older than this has
+#: its resting orders cancelled and stays dark until serviced again. Half the window.
+WS_FALLBACK_OMITTED_STALE_S = WS_FALLBACK_WINDOW_S / 2
 #: Near the exposure cap the fallback window shrinks to WS_NEARCAP_GRACE_S — a maker that cannot
 #: see the book near its risk limit rides the REST-verified reduced set briefly, then stops; it
 #: never quotes off a stale cache.
@@ -174,10 +223,30 @@ WS_NEAR_CAP_F = Decimal("0.7")
 #: still dark after this many seconds. 60 s = observed reconnect + the probation→recovery ladder.
 #: ⚠️ Direction: the grace can only DELAY the same halt; nothing quotes unverified.
 WS_NEARCAP_GRACE_S = 0.0  # placeholder — production value withheld
-#: Graced near-cap episodes allowed per run [review CONCERN 3]: recovery clears
-#: `_ws_down_since`, so a flapping socket earns a fresh grace each episode — bounded here.
-#: Past this many, the pre-grace rail returns (first dark cycle near cap halts).
-WS_NEARCAP_GRACE_EPISODES = 3
+
+
+def ws_grace_max_requote_s() -> float:
+    """The slowest cadence the maker accepts on the WS book source: `WS_NEARCAP_GRACE_S / 3`.
+    Read off the constant at call time, never restated as a number."""
+    return float(WS_NEARCAP_GRACE_S) / 3.0
+
+
+#: ⛔ THE 503-WALL HOLD IS EVIDENCE-GATED TOO: the venue runs unannounced maintenance and
+#: publishes no reliable schedule, so the clock alone misses it. This many CONSECUTIVE open-orders fill polls answering 503 arm the same HOLD.
+MAINT_503_WALL_POLLS = 2
+#: The evidence hold's bound (= the reserved window length): past it the 503 wall reads INACTIVE
+#: and the normal WS guard (fallback → halt) runs again.
+MAINT_503_HOLD_MAX_S = 7200.0
+#: FLAP BOUND — a ROLLING WINDOW over RECOVERED SOCKET-CLOSE episodes, not a per-run lifetime
+#: count. A lifetime count halts runs whose episodes are hours apart (research:
+#: the private design notes §3-§4); the rail exists against a socket that
+#: FLAPS, which is a density claim. Past the budget inside the window the pre-grace rail returns
+#: (the next dark cycle near cap halts at once). ⛔ PARTIAL-FREEZE episodes are budget-EXEMPT:
+#: both failures this rail actually caught had no close code at all, so spending a socket budget
+#: on them bounds the wrong mode. Window stamps are `time.monotonic()` and the history is
+#: PER PROCESS — a relaunch resets it, deliberately.
+WS_BOUNCE_WINDOW_S = 7200.0
+WS_BOUNCE_BUDGET = 3
 #: PROBATION CHURN BOUND. A persistent PARTIAL freeze alternates probation-place /
 #: relapse-cancel every 2 cycles, each pair forfeiting the dropped books' queue position and
 #: spending one un-C-a-bounded REST read per dark book. After this many RELAPSES in one episode
@@ -186,7 +255,7 @@ WS_NEARCAP_GRACE_EPISODES = 3
 #: this exists to allow. Direction is safe (fewer places, never more).
 WS_PROBATION_MAX_RELAPSES = 2
 #: How many requote intervals a book's last touch may age before it stops counting as a MARK
-#: [mm-review 2026-08-20]. Marks feed the near-cap NOTIONAL rail and the fallback ordering; an
+#: Marks feed the near-cap NOTIONAL rail and the fallback ordering; an
 #: expired one is DROPPED, and unmarked already means <n>/contract — the conservative side.
 MARK_STALE_CYCLES = 10
 
@@ -194,21 +263,29 @@ MARK_STALE_CYCLES = 10
 def ws_fallback_slugs(inventory: Mapping[str, Decimal], ticks: Mapping[str, Any],
                       cap: int = WS_FALLBACK_MAX_BOOKS,
                       sizes: Mapping[str, int] | None = None,
-                      marks: Mapping[str, Decimal] | None = None) -> list[str]:
-    """The reduced quote set for a WS outage: every held book (|inv|>0) first — ALL of them,
-    even past `cap`, because an unquoted held book cannot work down — then the remaining slate
-    by configured size DESC, up to `cap` total.
+                      marks: Mapping[str, Decimal] | None = None,
+                      serviced: Mapping[str, float] | None = None,
+                      ws_ok: Container[str] = ()) -> list[str]:
+    """The reduced quote set for a WS outage: every held book the ws cache still serves
+    (`ws_ok` — free, no slot), then at most `cap` books that may need a forced REST read:
+    REST-needing held books first, then the remaining slate by configured size DESC while the
+    set is under `cap`.
+
+    ⛔ HARD CAP ON FORCED-REST SERVICE, HELD BOOKS ROTATE. Reading every held book past `cap`
+    ran the REST fallback at ~3–3.5 req/s and banned the key. With more REST-needing held books than `cap`, the ones NEVER or LEAST RECENTLY
+    serviced this episode (`serviced`, slug → epoch seconds, stamped by the caller on choice)
+    are chosen, exposure breaking ties — so a partial freeze cannot starve a dark book behind
+    ws-served ones. The caller cancels an omitted book's orders past `WS_FALLBACK_OMITTED_STALE_S`.
 
     ⛔ LIMITS ONLY THE QUOTE-LOOP ITERATION — callers must never prune `self.ticks`/
     `self.inventory` with this: the reconciler and teardown flatten iterate those, and shrinking
     them blinds teardown to a held book.
 
-    ⛔ HELD BOOKS ARE ORDERED BY MEASURED EXPOSURE. MEMBERSHIP IS UNCHANGED — no held book is
-    ever dropped — but order is the only bound available once `held > cap`: the cycle paces
-    after every market and can be cut short by a halt, so the most-exposed book is quoted FIRST.
-    `marks` is the cycle's own touch mid NET of our resting orders; a book with NO mark is
-    valued at <n>/contract, the same conservative convention `ws_near_cap_notional` uses, so
-    it sorts EARLY rather than vanishing. Ties break alphabetically for determinism."""
+    ⛔ THE CHOSEN HELD BOOKS ARE ORDERED BY MEASURED EXPOSURE: the cycle paces after every market
+    and can be cut short by a halt, so the most-exposed book is quoted FIRST. `marks` is the
+    cycle's own touch mid NET of our resting orders; a book with NO mark is valued at
+    <n>/contract, the same conservative convention `ws_near_cap_notional` uses, so it sorts
+    EARLY rather than vanishing. Ties break alphabetically for determinism."""
     # Intersect with the SLATE: a carried book whose tick read failed at prepare() is in
     # inventory but NOT in ticks, and `_quote_market` KeyErrors on it. Teardown still sees it.
     def _exposure(slug: str) -> Decimal:
@@ -218,13 +295,19 @@ def ws_fallback_slugs(inventory: Mapping[str, Decimal], ticks: Mapping[str, Any]
         qty = Decimal(inventory[slug]).copy_abs()
         return qty * (marks or {}).get(slug, _ONE)
 
-    held = sorted((s for s, q in inventory.items() if q != 0 and s in ticks),
-                  key=lambda s: (-_exposure(s), s))
-    out = list(held)
-    rest = [s for s in ticks if s not in out]
+    held = [s for s, q in inventory.items() if q != 0 and s in ticks]
+    free = [s for s in held if s in ws_ok]
+    need = [s for s in held if s not in ws_ok]
+    if len(need) > cap:
+        v = serviced or {}
+        # never-serviced first, then least recently serviced, then most exposed
+        need.sort(key=lambda s: (s in v, v.get(s, 0.0), -_exposure(s), s))
+        need = need[:cap]
+    out = sorted(free + need, key=lambda s: (-_exposure(s), s))
+    rest = [s for s in ticks if inventory.get(s, 0) == 0]
     rest.sort(key=lambda s: (-(sizes or {}).get(s, 0), s))
     for slug in rest:
-        if len(out) >= max(cap, len(held)):
+        if len(out) >= cap:
             break
         out.append(slug)
     return out
@@ -309,10 +392,6 @@ def ws_near_cap_notional(inventory: Mapping[str, Decimal], caps: Mapping[str, in
 
 log = logging.getLogger(__name__)
 
-#: The venue's collection grain and its scale — see `paid_rebate_cents`.
-_ONE_CENT = Decimal("0.01")
-_CENTS_PER_DOLLAR = Decimal("100")
-
 #: ⛔ THE **FALLBACK**, NOT THE RULE. `minimumTradeQty` is PER-MARKET and the spread is three
 #: orders of magnitude wide across families. Generalising one family's minimum sent dust closes
 #: into books whose minimum is larger — a guaranteed refusal, every teardown.
@@ -338,19 +417,6 @@ SETTLED_MARKET_STATUSES: frozenset[str] = frozenset({"MARKET_STATUS_RESOLVED"})
 
 # ── the constants that are measurements ──────────────────────────────────────────────────────
 
-#: |Θ| for the Poly US maker rebate. The credit is Θ·C·p·(1−p) per fill.
-REBATE_COEF = Decimal("0.0125")
-
-#: The venue collects commissions rounded to the NEAREST cent (measured: a <n> formula fee
-#: collected as <n>, a <n> one as $0.0000). So a predicted credit below half a cent
-#: collects as $0.0000 and earns literally nothing.
-NEAREST_CENT_BOUNDARY = Decimal("0.005")
-
-#: ⛔ THE SIZE FLOOR. At size 1 the rebate maxes at 0.0125·0.5·0.5 = <n> — below the <n>
-#: boundary at EVERY price, so a size-1 maker fill earns zero rebate wherever it fills. Size 2
-#: clears only p∈[0.28,0.72], size 3 to ~p∈[0.16,0.84], size 5 to ~p∈[0.10,0.90] — NOT
-#: "everywhere". `rebate_rounds_to_zero` is the live per-price rule.
-MIN_SIZE = 5
 # The delayed-verify horizon for cancelled orders: past the venue's observed ~60–90s read lag,
 # with margin. One re-read per cancelled order at this age books any fill the immediate read
 # missed — the fill-loss class that ate <run-id> (−5 vs +5) and 2b (−12 vs 0).
@@ -378,6 +444,28 @@ PARKED_RECANCEL_MIN_S = 30.0
 # than breaching the venue budget (the safe direction), but it is unbounded — a per-poll verify
 # budget with the same skip-keeps-counting property is the fix if it is ever observed.
 PARKED_RECANCEL_MAX_PER_POLL = 8
+#: ── FEED QUARANTINE (the private design notes §4.3) ──────────────────────────
+#: The custody tick. ⛔ AN EXPLICIT CONSTANT, DELIBERATELY *NOT* DERIVED FROM `self.requote_s`.
+#: The live probe randomises the requote arm per run (`the probe registration file` `requote_ab`, arms
+#: ["4","6"]), so an inherited cadence would make a low-rate SAFETY loop re-rate itself every
+#: time the economic quoting experiment changed arms: 24 s/36 s ticks, 5/min or 3.33/min steady
+#: account reads instead of 2/min, and a transient ceiling near 25/min. A custody loop's request
+#: budget must not be a function of a pricing experiment. `max(60, RECONCILE_EVERY_CYCLES ×
+#: requote_s)` is rejected for the same reason: it buys nothing on every registered arm and
+#: re-couples the safety loop for any future arm above 10 s.
+#: ⚠️ RAISING THIS RE-OPENS ONE ARM-DERIVED RELATION: `heartbeat_stale_after_s` is 162 s on the
+#: live 4 s arm and 180 s on the 10 s default, both above this tick. Re-check it before moving.
+QUARANTINE_TICK_S = 60.0
+#: ⛔ NOT IN ANY CLOSABLE-REASON SET, and `CLOSABLE_OPEN_REASON` stays a SCALAR. `sweep_unverified`
+#: means one missing fact — did anything rest? — that an open-orders listing can answer. A dead
+#: QUARANTINED process has a stronger unknown: its REALIZED LEDGER may be incomplete, because the
+#: custody loop deliberately runs neither the pending-reconcile nor the activity-recovery
+#: machinery. Open orders plus positions describe the present; the missing fact is about the past.
+QUARANTINE_OPEN_REASON = "quarantined"
+#: The same strength, distinguishable in the operator trail: custody was DELIBERATELY abandoned.
+QUARANTINE_ABANDONED_OPEN_REASON = "quarantine_abandoned"
+#: Quarantine is UNBOUNDED BY TIME — no clock may call teardown. What time changes is the ALARM.
+QUARANTINE_ESCALATE_EVERY_S = 300.0
 #: Consecutive `poll_fills` listings an unknown order must appear in before the ORPHAN rail adopts
 #: and cancels it. ⛔ THE DEBOUNCE IS THE WHOLE SAFETY ARGUMENT, and it is about a
 #: CREATE, not about the venue: an id enters `self.resting` only when `_place` returns, so any
@@ -390,8 +478,7 @@ VERIFY_MAX_ATTEMPTS = 5      # then queue for ACTIVITIES RECOVERY — never a si
 # The TEARDOWN verify pass reads every parked order at once (`ignore_due`); an unpaced burst of
 # reads drew a CDN ban that blinded the sweep, the flatten and the verify reads. Paced.
 TEARDOWN_VERIFY_PACE_S = 1.0  # placeholder — production value withheld
-# …and the pacing is BOUNDED by wall time across the whole teardown pass
-# the phase runs up to 4× over as many as MAX_PARKED entries, and every paced
+# …and the pacing is BOUNDED by wall time across the whole teardown pass: the phase runs up to 4× over as many as MAX_PARKED entries, and every paced
 # second is a second the flatten waits on a halt. Past the budget the reads go unpaced.
 TEARDOWN_VERIFY_PACE_BUDGET_S = 10.0
 MAX_PARKED = 64              # a venue outage must not turn the parked set into a request leak
@@ -410,9 +497,14 @@ RECOVERY_MAX_S = 300.0
 #: The walk's oldest-edge skew margin: coverage means the walk's oldest trade createTime is at
 #: least this far before the order's placed_ts (measurable later from the 433 taped pairs).
 COVERAGE_SKEW_S = 60.0
-# How often the maker asks the VENUE what it holds. One request per interval, against a drift
-# that took minutes to reach several times the cap. [belief divergence]
+# How often the maker asks the VENUE what it holds. One request; at a 10s requote this is once a
+# minute, against a drift that took minutes to reach 3× the cap.
 RECONCILE_EVERY_CYCLES = 2  # placeholder — production value withheld
+# How long the durable lane record may stay UNWRITABLE before the run halts. A failed write is retried at
+# every booking and at every cycle top; the bound is a few requote cycles, not one write. Why a
+# bound at all: this file also carries the loss-cap ledger and the crash record, so a kill while
+# it is stale strands the position.
+DURABLE_STALE_HALT_S = 120.0
 #: How often a REAL run re-runs the LAUNCH-TIME verify over the whole slate [continuous maker
 #: P1b]. The hourly-window maker got an independent venue read (positions + open orders, compared
 #: against belief) at every start; a day-long child would get exactly one in 14 hours, so it is
@@ -422,15 +514,15 @@ RECONCILE_EVERY_CYCLES = 2  # placeholder — production value withheld
 #: which is far too expensive to spend on the sub-minute belief races the fast cadence sees.
 #: Two reads per hour.
 VERIFY_S = 3600.0
-#: How many CONSECUTIVE verify reads must agree that a book disagrees before it goes reduce-only
-#:. ⛔ NOT 1: this endpoint serves divergent replicas (belief and
-#: the venue often disagree — see `_venue_breach`) and the ORDER listing lags a reprice
+#: How many CONSECUTIVE verify reads must agree that a book disagrees before it goes reduce-only.
+#: ⛔ NOT 1: this endpoint serves divergent replicas (belief and
+#: the venue agree on ~35% of samples — see `_venue_breach`) and the ORDER listing lags a reprice
 #: by up to `LAG_HORIZON_S`, so a single read holds a healthy book down for a whole hour on an
 #: ordinary requote. The confirming read runs on the NEXT CYCLE, not the next hour — the same
 #: re-read-before-you-act discipline `_venue_breach` uses before a halt.
 VERIFY_CONFIRM_READS = 1  # placeholder — production value withheld
-#: How stale a recorded two-sided touch may be and still SEED an empty DECLARED non-sports book
-#: [continuous maker P1b]. Four hours = the venue's documented maintenance blackout, so a touch
+#: How stale a recorded two-sided touch may be and still SEED an empty DECLARED non-sports book.
+#: Four hours = the venue's documented maintenance blackout, so a touch
 #: recorded before the window is still usable at the reopen. ⚠️ The VENUE documents that books
 #: reopen empty; our own tape has not yet observed a venue-side empty (four windows unused), so
 #: the book-time this rail addresses is UNMEASURED — the first real night's `no_two_sided_touch`
@@ -438,17 +530,32 @@ VERIFY_CONFIRM_READS = 1  # placeholder — production value withheld
 #: markout of seeded fills concentrates in 5-minute empties no age gate excludes, which is why
 #: `SEED_SIZE_MAX` exists. Older → the book keeps skipping, exactly as it did before.
 EMPTY_BOOK_TOUCH_MAX_S = 4 * 3600.0
-#: Contracts per side a SEEDED quote may rest, whatever the seat's size [mm-review 2026-09-10].
+#: Contracts per side a SEEDED quote may rest, whatever the seat's size.
 #: The ceiling bounds every declared seat's short-horizon |Δmid| exposure, and the adverse markout
 #: of seeded fills concentrates in short empties that no age gate excludes — so SIZE, not age, is the rail that bounds this.
 #: ⛔ A CEILING, never a size: it is applied as a `min` after every other clamp has voted.
 SEED_SIZE_MAX = 1  # placeholder — production value withheld
 # Conditional order poll: when armed, an order PRESENT in the open-orders listing with an UNCHANGED
-# cumQuantity skips its per-order read-back — 2 of every 3 maker requests, ~99.9% redundant. Every
-# Nth poll is a forced FULL read so a stale listing can defer a fill by at most N polls, never lose
-# it. Listing ABSENCE never skips: the listing carries no pagination token, so a silent
-# server-side cap cannot be ruled out.
-CONDITIONAL_POLL_FULL_EVERY = 6
+# cumQuantity skips its per-order read-back — 2 of every 3 maker requests, ~99.9% redundant. A
+# successful listing whose last forced FULL read is at least FORCED_FULL_S old reads every order,
+# so a stale listing can defer a fill by at most ~FORCED_FULL_S + one poll, never lose it — a
+# TIME bound, so a faster poll cadence does not multiply the forced reads. Listing ABSENCE never
+# skips: the listing carries no pagination token, so a silent server-side cap cannot be ruled out.
+# Default = an every-6th-poll slot at the ~4.5 s probe cycle (request_overhead_listing_proof
+# 2026-09-24 § 5).
+FORCED_FULL_S = 27.0
+#: `fill-audit dephase @27s` (contract ws_fill_audit_contract § 4): under
+#: `--audit-dephase` the global forced-full wave is replaced by a PER-ORDER due time — an order is
+#: due once `FORCED_FULL_S` has passed since its last usable REST read (seeded at `sent_mono`), the
+#: seed staggered by the order's phase so a placement burst reads ~one per poll. Same max age; no
+#: intended average-request change. Phases are the golden-ratio sequence over first sightings: a
+#: hash of the id clusters (30 ids into 6 polls → ~8 in the fullest), this sequence stays within
+#: one of even for any run of consecutive orders.
+_AUDIT_PHASE_STEP = (math.sqrt(5.0) - 1.0) / 2.0
+#: `fill-audit interval 27→300s` SHADOW: LOG-ONLY. The age a 300 s
+#: policy (same due semantics as the dephase) would allow; every live AUDIT read it would have
+#: skipped is taped on `DEFAULT_AUDIT_SHADOW_CSV`. Nothing reads it back; live reads are unchanged.
+SHADOW_AUDIT_S = 300.0
 # A venue read older than this is announced, not obeyed silently — a restriction that outlives
 # its evidence quietly costs fills forever.
 VENUE_STALE_AFTER_S = 300.0
@@ -456,8 +563,10 @@ VENUE_STALE_AFTER_S = 300.0
 #: Poly's documented limit is 20 req/s per key. This is the self-imposed ceiling the cycle paces
 #: to, deliberately well under it: over-limit surfaces BOTH ways — throttling AND real 429s — so
 #: the symptom is a late, stale 200, the worst possible failure for a quote decision.
-#: Paced well under the documented limit: the venue trips on short bursts, so the ceiling is
-#: per-second, not per-minute, and it leaves the reseat and the operator tools room.
+#: ⛔ The venue trips the key on a BURST (43 requests in 4.1 s → 429), so the pacer bounds the
+#: in-cycle burst: 3.0 req/s ran clean for 244 s from a full bucket; 5.0 tripped a Cloudflare 429
+#: in 7 s. The '~100 req/min' line was the CF per-IP limit on mixed public+private traffic when
+#: /book shared this IP; the private-read line sits between 3 and ~5 req/s.
 DEFAULT_MAX_REQ_PER_S = 0.5  # placeholder — production value withheld
 VENUE_REQ_PER_S = 20.0
 
@@ -475,8 +584,8 @@ VENUE_REQ_PER_S = 20.0
 # are organically replaced long before it binds. Queue position is untouched precisely BECAUSE
 # nothing renews.
 #
-# ⚠️ Nothing here may become load-bearing: enforcement is UNOBSERVED, so the TTL is a second net
-# under our own cancels, never a replacement.
+# ⚠️ Nothing here may become load-bearing: enforcement is OBSERVED ONCE (one order,
+# `poly_gtd_experiment`), so the TTL is a second net under our own cancels, never a replacement.
 
 #: The TTL floor, enforced at startup, DERIVED FROM RESIDENCE — not from the requote cadence. The
 #: binding quantity is how long an order rests untouched (hours, measured). A TTL below that
@@ -499,120 +608,14 @@ TTL_NOT_ENFORCED_GRACE_S = LAG_HORIZON_S
 #: deadlines that do not exist is strictly worse than quoting GTC and knowing it.
 TTL_STALE_FALLBACK_PER_POLL = 3
 
-#: Quote actions. Strings rather than an enum so a tape row and an assertion read the same.
-HOLD = "hold"
-PLACE = "place"
-CANCEL = "cancel"
-REPLACE = "replace"
-
 #: ⛔ TEARDOWN ORDER IS LOAD-BEARING. Sweeping before flattening re-reads a book that the flatten
-#: is about to move. `bot/kalshi/maker.py` documents this order and had it backwards in four
-#: places until 2026-07-27.
+#: is about to move.
 # reconcile_pending sits between cancel_all and flatten: cancel-all can park blind orders, and the
 # flatten sizes off the inventory those parked fills belong to — flattening before reconciling
 # would size the disposal against a belief the next 90 seconds could prove wrong.
 TEARDOWN_PHASES = ("cancel_all", "reconcile_pending", "flatten", "sweep")
-
-#: Default tape locations. Module-level (rather than inline in `__init__`) so a test can redirect
-#: them in one place — a suite that writes to the production tape puts fabricated rows on the same
-#: file a real run appends to, and once they are interleaved nothing downstream can tell them apart.
-DEFAULT_QUOTE_CSV = durable.repo_path("logs", "poly_live_mm_quotes.csv")
-DEFAULT_CYCLE_CSV = durable.repo_path("logs", "poly_live_mm_cycles.csv")
-DEFAULT_FILL_CSV = durable.repo_path("logs", "poly_live_mm_fills.csv")
-#: ⛔ A FOURTH tape, created ONLY when `--order-ttl-s` is armed. A dedicated file rather than new
-#: columns on the three above, for two reasons: an OFF-mode run must be byte-identical (a widened
-#: header would freeze-rotate every existing tape on the next start of a run that does not even use
-#: the feature), and an order EXPIRY is a per-order terminal event with no home on a per-cycle or
-#: per-fill row. This is where enforcement quality is MEASURED continuously rather than assumed
-#: from one experiment [operator addendum 2026-08-27 §3].
-DEFAULT_TTL_CSV = durable.repo_path("logs", "poly_live_mm_ttl.csv")
-#: ⛔ A FIFTH tape — the  counterfactual, moved OFF `log.warning` [2026-09-01]. The
-#: decision line was written into the run log, which is subject to log rotation and retention no
-#: tape discipline protects, so "accumulate n≥20 and then read it" meant grepping unrotated run
-#: logs and could silently stop growing [the private design notes §3.5;
-#: the private design notes §A-2]. A dedicated file, for the TTL tape's reasons:
-#: a breach is a per-EPISODE terminal event with no home on a per-cycle or per-fill row, and
-#: widening an existing header would freeze-rotate a tape every consumer folds.
-DEFAULT_ADVEXIT_CSV = durable.repo_path("logs", "poly_live_mm_advexit.csv")
-
-# ⛔ COLUMN SEMANTICS, UNITS AND BLANK MEANINGS LIVE IN the private design notes — one line each
-# here, and the dictionary is the owner. `run_id` is the LAST column on all three tapes:
-# append-last keeps the name-keyed DictReader consumers safe across a schema change.
-_QUOTE_HDR = ["ts", "cycle", "slug", "tick", "bid", "ask", "my_bid", "my_ask", "improved",
-              "action_bid", "action_ask", "queue_ahead_bid", "queue_ahead_ask",
-              "inventory", "allow_bid", "allow_ask", "status", "read_ms", "sample_gap_s",
-              # Free book-stats: the CUMULATIVE counter, so Δ between rows is flow. LOGGING-ONLY
-              # floats (nothing quotes, sizes or gates off these). BLANK = venue omitted stats.
-              "shares_traded", "last_trade_px", "last_trade_qty", "last_trade_age_s",
-              # The touch NET of our own resting size (`net_of_self_touch`) — the self-clean
-              # per-cycle baseline; equals the raw touch whenever we rest nothing.
-              "net_bid", "net_ask",
-              # Which book served this cycle; partitions the tape for the ws-vs-REST accuracy
-              # read. Calibrate ws accuracy on {ws, ws_quiet} only — the rest ARE the REST book.
-              "book_src",
-              # my_*_size = what THIS cycle intends to rest AFTER the cooldown reducer;
-              # resting_*_qty = the belief REMAINDER at the END of the cycle (post-action).
-              # ⚠️ THE ROW MIXES TWO SNAPSHOTS: `net_*` is PRE-action, `resting_*_qty` POST-action
-              # — same expression, different instants. Never reconstruct one from the other.
-              # ⚠️ A BELIEF, not a venue read, and in SHADOW/DRY these describe orders that never
-              # reached the venue.
-              "my_bid_size", "my_ask_size", "resting_bid_qty", "resting_ask_qty",
-              # One `QUOTE_REASONS` value per side, on EVERY row incl. skips. Read
-              # `quote_reason`'s docstring before grouping — blank here is a WRITER BUG.
-              "reason_bid", "reason_ask",
-              # ⛔ EXISTS BECAUSE `status` CANNOT ANSWER THE QUESTION: `adverse_latch` is fourth
-              # in the precedence chain and skips are written before the chain runs at all. Read
-              # off the latch map directly, so it is INDEPENDENT of that chain. A STATE flag,
-              # not a duration.
-              "latch_active",
-              # What `place_limit_gtc`'s crossing guard SAW on this cycle's last place/replace —
-              # a SECOND, INDEPENDENT book from `bid`/`ask`. ⚠️ ONE ROW CARRIES ONE GUARD READ
-              # (the last placement), so never join these columns to a specific side.
-              "guard_bid", "guard_ask", "guard_age_s", "guard_src", "guard_refused",
-              # What the rebate-step rule reached on this book this cycle; join `my_*_size` for
-              # which side. ⛔ `sized:N` is NOT a claim that the fill earned anything — the venue
-              # rounds PER FILL INCREMENT and the increment is the TAKER's choice.
-              "rebate_step",
-              # The WS witness that overrode a stale-REST cross (`guard_src=ws_over_stale_rest`
-              # rows only). Pair `guard_ws_age_s` with `guard_age_s` — the override is auditable
-              # only as the two ages together.
-              "guard_ws_bid", "guard_ws_ask", "guard_ws_age_s",
-              # Same `_parse_book_stats` block as the flow columns, no extra venue read.
-              # `open_interest` is a LEVEL, not a counter: Δ is creation/redemption, not flow.
-              "open_interest", "oi_age_s",
-              # Which quote mode the RUN ran (`improve`/`join`), stamped per row so the A/B's
-              # (run × book) clusters form from the quote tape alone. It says which MODE was
-              # armed, never whether this row improved — that is `improved`.
-              "quote_mode",
-              # WHICH gate silenced an otherwise-healthy cycle: written ONLY on a `status=ok`
-              # row with BOTH sides disallowed, blank everywhere else (every other stand-down
-              # already names itself in `status`). DERIVED from flags the quote path already
-              # computed — it decides nothing.
-              "hold_cause",
-              # ── I1/I2 OBSERVABILITY the private design notes. ⛔ EVERY
-              # COLUMN BELOW IS TAPE-ONLY: no branch in this module reads one, and quoting is
-              # byte-identical without them. BLANK MEANS NOT OBSERVED — NEVER ZERO, on all five.
-              # I1: the belief `_reach_permits` reads (`self.inventory`), signed contracts, at
-              # the instant this row is written — NOT `inventory` above, which is the value the
-              # caller snapshotted earlier in the cycle; a REPLACE's own cancel-reconcile can
-              # move the belief between the two, and that difference is the point.
-              # `venue_position_src` is the `booked_via` of the last fill that moved it
-              # (ws/poll/verify/activities/cross), or `carry` while nothing has moved it.
-              "venue_position", "venue_position_src",
-              # I2: the last create ACK span on this book since the previous row (the client's
-              # `last_ack_lag_ms`, ms), the last cancel read-back verdict on this book since the
-              # previous row, and the `_unresolved_exposure` term `_reach_permits` actually
-              # evaluated (GROWTH branch only — the shrink exemption returns before that term,
-              # and then this is blank, which is NOT the same as the term being 0).
-              # ⚠️ ONE ROW CARRIES ONE OF EACH, from whichever SIDE produced it last — never
-              # join these to a specific side, exactly as for the `guard_*` cells.
-              "ack_lag_ms", "cancel_readback", "unresolved_exposure",
-              # ⛔ THE HOT-SLATE EPOCH [continuous maker P0]. `self.slate_epoch`, 0 at launch and
-              # +1 on every applied slate file — the join key that partitions a day-long child's
-              # tape into the book sets it actually ran. NEVER BLANK: a real 0 is written, and a
-              # blank cell means a pre-P0 tape era.
-              "epoch",
-              "run_id"]
+#: The flatten phase's one line on a warm `operator_roll`.
+WARM_ROLL_FLATTEN_SKIPPED = "flatten skipped: warm roll (residual carried)"
 
 
 def _guard_cols(seen: Optional[dict]) -> tuple[str, str, str, str, str]:
@@ -635,7 +638,7 @@ def _guard_cols(seen: Optional[dict]) -> tuple[str, str, str, str, str]:
 
 
 def _guard_ws_cols(seen: Optional[dict]) -> tuple[str, str, str]:
-    """The three `guard_ws_*` cells [newer-witness rule 2026-09-03].
+    """The three `guard_ws_*` cells (newer-witness rule).
 
     Blank unless this placement was an OVERRIDE: the client only records a witness on the
     `ws_over_stale_rest` path, so "no witness" and "the guard did not run" are the same three
@@ -650,124 +653,14 @@ def _guard_ws_cols(seen: Optional[dict]) -> tuple[str, str, str]:
     )
 
 
-_CYCLE_HDR = ["ts", "cycle", "wall_s", "requests", "req_per_s", "markets_total", "markets_quoted",
-              "markets_skipped", "missed_cycles", "max_staleness_s", "actions", "paused",
-              "rss_mb", "avail_mb", "swap_free_mb", "ws_stale_rereads", "ws_capped",
-              "ws_outage",
-              # ⛔ On a frame-alive socket the C-a stale-re-read path is UNREACHABLE for a quiet
-              # book, so the periodic re-verify is the only per-book freeze detector left.
-              # `ws_reverify_stale_cache` > 0 is the SILENT-UNSUBSCRIBE signal; read it beside
-              # `ws_reverifies` (0 re-verifies means the bound was UNEXERCISED, not clean).
-              "ws_reverifies", "ws_reverify_stale_cache",
-              "ws_down_s", "halt_reason",
-              # Books on THIS run's slate currently latched — the per-cycle roll-up of the quote
-              # tape's `latch_active`; a real 0 is written, never blank. Off-slate latches are
-              # EXCLUDED. A CONVENIENCE for spotting a latch storm; per-book truth is the quote
-              # tape.
-              "latched_books",
-              # In-run ORPHAN rail — RUN-CUMULATIVE, not per-cycle: read as a step function and
-              # diff adjacent rows for "when". Nonzero `orphans_seen` = the venue held an order
-              # this process never recorded. `orphans_reported` needs a HUMAN: a listed order we
-              # could not attribute and did not adopt, so its exposure is UNCOUNTED for the rest
-              # of the run. Taped here rather than on the TTL tape because that tape is not
-              # written at all without `--order-ttl-s`.
-              "orphans_seen", "orphans_cancelled", "orphans_reported",
-              # ⛔ THE HOT-SLATE EPOCH + THE CADENCE THAT CYCLE RAN [continuous maker P0]. Both
-              # are the LIVE values (`slate_epoch`, `requote_s`), never the launch line's: a
-              # day-long child re-registers its cadence arm at every reseat, so the cadence
-              # corpus keys on this pair and not on the manifest's single `requote_s`.
-              # Never blank; a blank cell is a pre-P0 tape era.
-              "epoch", "requote_s",
-              "run_id"]
-# ⚠️ `commission_order_total` and `predicted_rebate_on_cum` are per-ORDER quantities on a
-# per-INCREMENT row — see `Fill`. Total them by taking the LAST row per `order_id`, never by
-# summing the column.
-_FILL_HDR = ["ts", "slug", "side", "order_id", "price", "size", "filled_qty", "cum_filled_qty",
-             "commission_order_total", "commission_verdict", "predicted_rebate_on_cum",
-             "queue_ahead", "time_to_fill_s", "improved", "order_state",
-             "mid_at_fill", "mid_age_s", "avg_px", "late_booked", "booked_via",
-             "best_bid", "best_ask", "book_src", "net_bid_place", "net_ask_place",
-             # BOOKING-instant touch, that frame's content age, and the venue-measured
-             # trade→booking lag — ⛔ NOT a fill-instant mark; most rows are booked by a REST
-             # poll one or more requote intervals after the trade.
-             "booking_bid", "booking_ask", "booking_touch_age_s", "fill_stamp_lag_s",
-             "venue_ts",
-             # NET-OF-SELF booking touch: most improved-fill stamps were OUR OWN quote's width,
-             # so the self-inclusive columns above cannot answer the improve-profit question.
-             # Blank in shadow/DRY, when late_booked, and when the net side empties.
-             "booking_net_bid", "booking_net_ask",
-             # ADVERSE-LATCH RULE INPUTS — populated on the ONE probe-lane fill whose round trip
-             # armed a latch, blank on every other row and every other lane. `latch_rule` is the
-             # assignment MECHANISM behind `latch_ban_s` (drawn arms are independent of severity;
-             # the retired `sev_mult` ladder was not), and is ABSENT entirely on pre-2026-09-01
-             # tapes — which is how the eras are told apart.
-             "latch_hs", "latch_hs_src", "latch_ratio", "latch_ban_s", "latch_fallback",
-             "latch_rule",
-             # Was the private order/fill WS subscribed when this increment was booked — 1/0,
-             # DELIBERATELY not the tape's Y/N spelling: this column exists to be averaged into
-             # a per-fill blind duty cycle, and 1/0 is the form that arithmetic reads.
-             "feed_subscribed",
-             # THE REQUOTE-AWARE FILL CLOCKS — `time_to_fill_s` restarts on every REPLACE and so
-             # cannot separate "we requoted into a fill" from "the market came to us";
-             # `order_rest_s` is the honest per-order age, `price_rest_s` the side's continuous
-             # time AT THIS PRICE. Blank means CANNOT-DATE, never 0.
-             "order_rest_s", "price_rest_s",
-             # ⛔ THE HOT-SLATE EPOCH THIS FILL WAS BOOKED UNDER [continuous maker P0]. The
-             # epoch→arm map lives in the supervisor journal, so this cell is what lets a fill
-             # be attributed to the cadence/size arm the book was seated with. Never blank.
-             "epoch",
-             "run_id"]
+#: Raised BEFORE any send (`venue_budget.acquire` / the route latch), so no request-tape row.
+_PRESEND_REFUSALS = (venue_budget.VenueRefused, venue_backoff.VenueBackoff)
 
-#: ONE row per TTL-relevant observation. `run_id` last, like the other three tapes.
-#:   event  — the vocabulary is CLOSED and each value is a different claim:
-#:     `stamped`        a create went out carrying this deadline (the denominator).
-#:     `expired`        the VENUE said so. The only value that is evidence of enforcement, and
-#:                      `lag_s` is an UPPER bound bounded by our poll cadence, never a
-#:                      venue-measured latency.
-#:     `purged_past_deadline`  vanished from the order store past its deadline. CONSISTENT with
-#:                      expiry, never proof of it; changes NO retirement decision.
-#:     `stale_deadline` the venue is not holding our deadline. We cancel; the next cycle
-#:                      re-places with a fresh one.
-#:     `not_enforced`   ⛔ past deadline + grace and STILL RESTING — the venue accepted the field
-#:                      and does not act on it. TTL mode is disabled for the rest of the run.
-#:     `disabled`       TTL mode turned itself off; `verdict` carries why.
-#:   `lag_s` = observed − deadline (blank when either is unknown).
-_TTL_HDR = ["ts", "event", "slug", "side", "order_id", "deadline_ts", "observed_ts", "lag_s",
-            "state", "verdict", "run_id"]
-
-#: The  counterfactual, ONE ROW PER MARK-TRIPWIRE BREACH (breaches only, never per
-#: cycle). Column semantics: the private design notes.
-#:   resolves_at    the epoch this run was given, or BLANK. ⛔ Blank is an ABSENCE and `reason`
-#:                  says which — never 0, never "now".
-#:   ttr_h          hours to that instant, signed. NEGATIVE is a real state (the stamp is 00:00Z
-#:                  of the slug's EVENT date, a LOWER bound), not a parse error.
-#:   side           `bid` = a long exits into the bid; `ask` = a short covers at the ask.
-#:   crossable_px   the touch price that exit would take; `depth` its displayed qty.
-#:   would_cross    `YES` only when the book resolves inside 24 h AND displayed depth covers the
-#:                  whole position. ⛔ DATA ONLY: this maker is `post_only=True` always and has
-#:                  no taker path — a YES is evidence, never an instruction.
-#:                  ⛔ ON THE PROBE LANE `YES` IS UNREACHABLE BY CONSTRUCTION (in-play books whose
-#:                  event-date stamp is already PAST, so the `0 < ttr < 24 h` limb cannot hold),
-#:                  SO A FUTURE "n>=20 WITH 0 YES" IS NOT EVIDENCE AGAINST CROSSING.
-#:   reason         blank when a resolve-at was supplied; see ADVEXIT_UNDATED / ADVEXIT_NO_MAP.
-_ADVEXIT_HDR = ["ts", "slug", "resolves_at", "ttr_h", "side", "crossable_px", "depth", "inv",
-                "would_cross", "reason", "run_id"]
 #: ⛔ TWO NAMES, DELIBERATELY: `undated` is a property of the BOOK (undatable slug),
 #: `no_resolves_at` of the LAUNCH (the flag was never passed). Collapsing them would make the
 #: degenerate era indistinguishable from an undatable book on the same tape.
 ADVEXIT_UNDATED = "undated"
 ADVEXIT_NO_MAP = "no_resolves_at"
-
-
-def gtd_stamp(epoch_s: float) -> str:
-    """Epoch seconds → the RFC-3339 form the venue echoed verbatim in the T5 preview probe:
-    WHOLE SECONDS, UTC, `Z` suffix. The fraction is TRUNCATED, not rounded — a rounded stamp can
-    land a hair in the future of the deadline we recorded locally, and the comparison that
-    decides "did the venue keep our deadline" must never be the thing that invents a
-    disagreement.
-    """
-    return _dt.datetime.fromtimestamp(
-        int(epoch_s), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class ShadowViolation(RuntimeError):
@@ -780,170 +673,6 @@ class ShadowViolation(RuntimeError):
 
 # ── pure helpers ─────────────────────────────────────────────────────────────────────────────
 
-def predicted_rebate(price: Decimal, size: Decimal | int) -> Decimal:
-    """The documented Poly US maker credit for `size` contracts at `price`, as a POSITIVE
-    magnitude. Decimal throughout: this is compared against a <n> rounding boundary, and a
-    float's binary error there is a wrong verdict, not a rounding nit.
-
-    ⚠️ This is the UN-ROUNDED formula. The venue collects the credit rounded to the nearest cent
-    PER FILL INCREMENT (measured: <n>→<n>, <n>→<n>, <n>→<n>), so the realised
-    rate is a step function of order size and the modelled daily figure is an upper bound.
-    ⛔ THE ROUNDING IS PER FILL INCREMENT, NOT PER ORDER, and the increment is chosen by the
-    TAKER, not by our resting size — so `min_rebate_size` is NECESSARY, NOT SUFFICIENT, and is
-    not a guarantee that a fill earns anything. A material share of fills forfeit the rebate to
-    sub-size increments. Screen books on the counterparty's increment distribution, not on our size alone.
-    """
-    return REBATE_COEF * price * (_ONE - price) * (size if isinstance(size, Decimal)
-                                                   else Decimal(size))
-
-
-def rebate_rounds_to_zero(price: Decimal, size: int) -> bool:
-    """True when a fill of `size` at `price` earns NOTHING because the venue's nearest-cent
-    collection rounds the credit away. The live per-price rule — read this, not the size floor,
-    when asking whether a particular market is worth quoting."""
-    return predicted_rebate(price, size) < NEAREST_CENT_BOUNDARY
-
-
-def min_rebate_size(price: Decimal) -> int:
-    """The smallest contract count whose predicted rebate reaches the half-cent boundary at this
-    price. p(1−p) is maximal at p=0.5, so this grows sharply toward either extreme."""
-    per_contract = predicted_rebate(price, 1)
-    if per_contract <= _ZERO:
-        return 0
-    return int((NEAREST_CENT_BOUNDARY / per_contract).to_integral_value(rounding=ROUND_CEILING))
-
-
-def paid_rebate_cents(price: Decimal, size: Decimal | int) -> int:
-    """What the venue actually PAYS for one fill increment of `size` at `price`, in whole cents.
-
-    The venue collects the maker credit `0.0125·p·(1−p)·C` rounded to the NEAREST cent per FILL
-    INCREMENT (venue-reference skill § maker rebate; measured exact by fill —
-    <n>→<n>, <n>→<n>, <n>→<n>). Nearest cent, ties UP: the <n> boundary is
-    the same one `rebate_rounds_to_zero` calls dead below and paid at, so both read the rule
-    one way. ⛔ The one rounding helper — no caller re-implements this quantize.
-    """
-    paid = predicted_rebate(price, size).quantize(_ONE_CENT, rounding=ROUND_HALF_UP)
-    return int(paid * _CENTS_PER_DOLLAR)
-
-
-def size_refusal(size: int) -> Optional[str]:
-    """Reason to refuse this quote size outright, or None.
-
-    ⛔ Do not relax this to "save capital". The rebate is the ONLY positive term in this lane's
-    economics, and below the floor the venue rounds it to zero — a smaller size does not earn less,
-    it earns NOTHING, while carrying the same adverse-selection and inventory risk. A cheaper run
-    that cannot earn is more expensive than no run.
-    """
-    if size < MIN_SIZE:
-        best_case = predicted_rebate(Decimal("0.50"), 1)
-        return (
-            f"REFUSING size {size}: the minimum quote size is {MIN_SIZE}. The Poly maker rebate is "
-            f"0.0125·C·p·(1−p) and the venue collects commissions rounded to the NEAREST cent, so a "
-            f"credit below ${NEAREST_CENT_BOUNDARY} collects as $0.0000. At size 1 the credit peaks "
-            f"at ${best_case} (p=0.50) and is therefore below the boundary at EVERY price — a "
-            f"size-1 fill earns nothing anywhere. Size {MIN_SIZE} clears the boundary across roughly "
-            f"p∈[0.10,0.90]; use `min_rebate_size(price)` for the exact figure at a given price.")
-    return None
-
-
-def parse_sizes(spec: str, slugs: Iterable[str]) -> dict[str, int]:
-    """`"12"` → every slug at 12; `"slug-a:25,slug-b:12"` → per-book, EVERY slug required.
-
-    ⛔ No default for an unnamed slug and no silent drop: a per-book spec that forgets a book
-    would otherwise quote it at some fallback size the operator never chose, on the one axis
-    that scales both the rebate and the adverse tail. Refuses (returns via ValueError) rather
-    than guessing. [per-book sizing, 2026-07-30]
-    """
-    wanted = [s for s in slugs]
-    spec = spec.strip()
-    if ":" not in spec:
-        try:
-            uniform = int(spec)
-        except ValueError:
-            raise ValueError(f"--size {spec!r}: want an integer or slug:size pairs")
-        return {s: uniform for s in wanted}
-    sizes: dict[str, int] = {}
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        slug, _, raw = part.rpartition(":")
-        slug, raw = slug.strip(), raw.strip()     # `a : 25` refuses on the SIZE, not on a
-        if not slug:                              # phantom missing slug [review N2]
-            raise ValueError(f"--size {part!r}: want slug:size")
-        if slug in sizes:
-            # Last-wins would silently drop the first value — the one shape of this spec that
-            # produces a wrong size with no error and no visible trace. [review N1]
-            raise ValueError(f"--size names {slug!r} twice ({sizes[slug]} then {raw!r}) — "
-                             f"one size per book")
-        try:
-            sizes[slug] = int(raw)
-        except ValueError:
-            raise ValueError(f"--size {part!r}: {raw!r} is not an integer")
-    missing = [s for s in wanted if s not in sizes]
-    extra = [s for s in sizes if s not in wanted]
-    if missing:
-        raise ValueError(f"--size names no size for {missing} — every quoted book needs an "
-                         f"explicit size, or pass one integer for all of them")
-    if extra:
-        raise ValueError(f"--size names {extra}, which are not in --slugs")
-    return sizes
-
-
-def cap_contracts(size: int, cap_fills: int) -> int:
-    """The per-market inventory cap in CONTRACTS, from a cap expressed in FILLS.
-
-    ⛔ The cap is stated in fills because a CONTRACT cap is not size-invariant: 30 contracts binds
-    after 3 fills at size 10 but 30 fills at size 1, and that difference — not any real change in
-    risk appetite — was the entire fake 23× size ramp
-    (`the private design notes`). In fills, "3" means the same amount of
-    adverse selection at every size.
-    """
-    if cap_fills <= 0:
-        raise ValueError(f"cap_fills must be positive, got {cap_fills}")
-    return size * cap_fills
-
-
-def _reduce_only(inventory: Decimal) -> tuple[bool, bool]:
-    """(bid allowed, ask allowed) when only the side that REDUCES may quote.
-
-    Flat means neither: with nothing to reduce, every quote adds.
-    """
-    if inventory > _ZERO:
-        return False, True          # long: the ask reduces
-    if inventory < _ZERO:
-        return True, False          # short: the bid reduces
-    return False, False
-
-
-def sides_allowed(inventory: Decimal, cap: int) -> tuple[bool, bool]:
-    """(bid allowed, ask allowed) for one market, given signed inventory and its contract cap.
-
-    ⛔ AT THE CAP WE DO NOT STOP QUOTING — we stop quoting the side that ADDS and keep quoting the
-    side that REDUCES. Pulling both leaves the inventory parked with nothing working to take it
-    off, which converts a bounded maker position into an unhedged directional one.
-
-    `>=`, not `>`: a guard written with a strict inequality is one contract away from not firing.
-    Overshoot (a partial-fill race past the cap) still reduces rather than stopping everything.
-    `cap=0` is a deliberate reduce-only mode.
-    """
-    if inventory.copy_abs() >= cap:
-        return _reduce_only(inventory)
-    return True, True
-
-
-def global_sides_allowed(inventory: Decimal, gross_exposure: Decimal,
-                         max_total: int) -> tuple[bool, bool]:
-    """The book-wide exposure cap, applied to ONE market's sides. `max_total <= 0` disables it —
-    the repo's 0-disables convention, same as the loss caps and the memory guard.
-
-    `gross_exposure` is Σ|inventory| across every market: a long in one market and a short in
-    another are not netted, because they do not settle against each other.
-    """
-    if max_total <= 0 or gross_exposure < max_total:
-        return True, True
-    return _reduce_only(inventory)
-
 
 def norm_slug(slug: str) -> str:
     """The comparison key for a market slug: stripped and lower-cased.
@@ -954,24 +683,9 @@ def norm_slug(slug: str) -> str:
     return str(slug).strip().lower()
 
 
-def quote_action(resting: Optional[Decimal], desired: Optional[Decimal]) -> str:
-    """What to do with one side, given the price resting on the venue and the price we now want.
-
-    ⛔ EQUAL PRICES MEAN HOLD, AND HOLDING IS THE POINT. Queue position is the dominant variable
-    in this lane, and a cancel/replace at the same price gives up the
-    whole queue and buys nothing. Compared as Decimals, so `0.4400` and `0.44` are the same
-    price — a string compare would forfeit the queue every single cycle.
-    """
-    if resting is None:
-        return PLACE if desired is not None else HOLD
-    if desired is None:
-        return CANCEL
-    return HOLD if resting == desired else REPLACE
-
-
 #: `quote_reason`'s closed vocabulary — the tape's `reason_bid`/`reason_ask` values.
 #: ⛔ `seeded_last_touch` is NOT produced by `quote_reason` — it is written OVER its answer by the
-#: empty-book seed [continuous maker P1b], because that cycle's prices came from the durable
+#: empty-book seed, because that cycle's prices came from the durable
 #: touch record and not from any book this cycle read. It labels the whole row, both sides.
 QUOTE_REASONS = ("hold", "place", "pull", "inventory_skew", "net_touch_move",
                  "improve_tick_rounding", "no_prior_touch", "net_unreadable", "other",
@@ -1034,16 +748,16 @@ def quote_reason(action: str, *, resting: Optional[Decimal], desired: Optional[D
 
 
 # A completed round trip that realized at least this much loss PER CONTRACT triggers the
-# post-adverse cooldown. Calibrated on live episodes: a news-gap exit should trigger while an
-# ordinary drift exit should not.
+# post-adverse cooldown. Calibrated on two live episodes: a news-gap exit
+# realized −<n> (should trigger) while an ordinary drift exit runs ~−<n> (should not).
 ADVERSE_RT_PER_CONTRACT = Decimal("0.01")  # placeholder — production value withheld
 #: How far AHEAD of the maker's clock a `clear_adverse_latch` ack may be dated and still count.
 #: Small on purpose: it exists to absorb operator/host clock skew, not to accept a future date.
 #: A stamp past it is refused, because a future ack does not clear once — it stays in the
-#: level-triggered file and out-dates every re-fire after it. [r3 polish item 1]
+#: level-triggered file and out-dates every re-fire after it.
 ACK_MAX_SKEW_S = 60.0
 
-# ── PROBE-LANE ADVERSE RULE [cycle-4 P1, the private design notes §1] ────
+# ── PROBE-LANE ADVERSE RULE (the private design notes §1) ─────────────────
 # ⛔ PROBE LANE ONLY. Every other lane keeps the incumbent rail BIT-FOR-BIT: the absolute
 # ADVERSE_RT_PER_CONTRACT bar above and a RUN-LIFETIME latch. The lane conditioning is the most
 # load-bearing line of this change — the private suite pins it in BOTH directions.
@@ -1052,7 +766,7 @@ ACK_MAX_SKEW_S = 60.0
 #            our own resting size, stamped at PLACEMENT). ⛔ NEVER best_bid/best_ask — those are
 # SELF-INCLUSIVE, and a replay that used them mis-banded armings and flipped conclusions. With no usable
 #            net width the trigger falls back to the INCUMBENT ABSOLUTE BAR and TAPES that it did.
-#   SCOPE    ⛔ SUPERSEDED 2026-09-01 — see LATCH_BAN_ARMS_S below. `adverse_ban_seconds` is
+#   SCOPE    ⛔ SUPERSEDED — see LATCH_BAN_ARMS_S below. `adverse_ban_seconds` is
 #            retained and still pinned: it is the revert target. Re-admission returns the book to
 #            NORMAL quoting, not reduce-only; run-lifetime survives only via repeated re-trips.
 # k=2: spares genuinely wide books (sub-spread trips are less than one fill's own credit) and
@@ -1104,19 +818,15 @@ LATCH_RULE_RANDOM = probe_config.LATCH_RULE_RAND_60_180_600_1800
 #: the no-rule default; if the two ever disagree, a run would draw one set and tape the other.
 assert LATCH_BAN_ARMS_S == tuple(
     float(a) for a in probe_config.LATCH_BAN_ARMS_BY_RULE[LATCH_RULE_RANDOM])
-#: The retired severity-multiplier rule. Not emitted by this build; kept as the vocabulary a
-#: revert tapes, and as the label for pre-2026-09-01 rows (which carry NO column at all — the
-#: fills tape rotates at the schema bump, so absence, not this value, marks the old era).
-LATCH_RULE_SEVERITY = "sev_mult"
-#: ⛔ THE POST-KILL PROBE RULE, AND THE SHIPPED DEFAULT [cycle-4 §1 falsifier (b) FIRED
-#: 2026-09-01, the private design notes]. Run-lifetime scope — the SAME rail the
+#: ⛔ THE POST-KILL PROBE RULE, AND THE SHIPPED DEFAULT (cycle-4 §1 falsifier (b) fired,
+#: the private design notes). Run-lifetime scope — the SAME rail the
 #: main lane has always had — but it gets its OWN tag rather than the main lane's blank, because
 #: a probe-lane latch under this rule still fires on the width-normalised cycle-4 TRIGGER and a
 #: reader must be able to separate this era from `sev_mult`, `rand900_1800` and
 #: `rand60_180_600_1800` row by row.
 LATCH_RULE_LIFETIME_REVERTED = probe_config.LATCH_RULE_LIFETIME
-#: ⛔ THE LATCH-ONLY CONTROL ARM'S TAG [AMENDMENT 19c,
-#: the private design notes]. A cell drawn into the control arm
+#: ⛔ THE LATCH-ONLY CONTROL ARM'S TAG (the private design notes).
+#: A cell drawn into the control arm
 #: EVALUATES the trigger, TAPES the arming row under this tag with `latch_ban_s` BLANK, and does
 #: NOT latch. That row IS the marker: `latch_rule` is written only inside the trigger branch, so
 #: a fills row carrying `off` is precisely a would-have-armed instant that was not armed — the
@@ -1126,23 +836,24 @@ LATCH_RULE_LIFETIME_REVERTED = probe_config.LATCH_RULE_LIFETIME
 LATCH_RULE_CONTROL_OFF = probe_config.LATCH_RULE_OFF
 
 
-# ── the GAME-CLOCK GUARD [AMENDMENT 41, operator 2026-09-10] ─────────────────────────────────────
+# ── the GAME-CLOCK GUARD ─────────────────────────────────────────────────────────────────────
 #
-# ⛔ WHY IT IS NOT THE ADVERSE LATCH. A live run lost most of a night's price-realized in derivative books
-# at game end: bids filled in the last minutes and the mid collapsed at the final whistle. The adverse
-# latch fires AFTER a round trip — on a book that is RESOLVING, the first trip IS the whole loss and
-# there is no second one to protect. This rail arms on the GAME's own clock
+# ⛔ WHY IT IS NOT THE ADVERSE LATCH. A derivative book at game end can go 0.815 → 0.075 in thirty
+# seconds after a fill. The adverse latch fires AFTER a round trip — on a book that is RESOLVING, the first trip
+# IS the whole loss and there is no second one to protect. This rail arms on the GAME's own clock
 # instead, before the entry.
 #
 # ⛔ IT GUARDS DERIVATIVES ONLY, BY SEAT, NEVER BY SPORT. The guarded set is whatever
-# `--clock-guard-slugs` names (the registry's `clock_guard.classes`). Moneyline books are not guarded.
+# `--clock-guard-slugs` names (`the probe registration file` `clock_guard.classes` → the alt/prop/total/3-way
+# classes). MONEYLINE (`aec-`) IS DELIBERATELY UNGUARDED: it runs the latch-off experiment and the
+# reward accrues there.
 #
 #: A row older than this is UNKNOWN, and unknown NEVER stands a book down. The recorder polls on a
 #: 60 s grid, so this is three missed cycles — long enough that a single overrun or a retry ladder
 #: does not disarm the guard, short enough that a dead sidecar cannot hold a guard armed on a state
 #: nobody has observed. ⛔ THE FAIL DIRECTION IS "QUOTE AS BEFORE": the guard is an ADDITION to
 #: every rail that already governs (caps, latch, tripwire, loss cap), so its absence is the
-#: pre-amendment behaviour and never an unprotected one.
+#: unguarded behaviour and never an unprotected one.
 CLOCK_GUARD_STALE_S = 180.0
 #: Football's final stretch: the FOURTH quarter at or under `CLOCK_GUARD_FOOTBALL_CLOCK_S`
 #: remaining, or ANY period at or above 5 — overtime, where every snap can resolve the book.
@@ -1211,7 +922,7 @@ def _clock_seconds(raw: str) -> Optional[int]:
 
 
 def ban_arms_for_rule(rule: str) -> tuple[float, ...]:
-    """The REGISTERED arm set for one randomized latch rule [2026-09-04].
+    """The REGISTERED arm set for one randomized latch rule.
 
     ⛔ THE RULE OWNS ITS ARMS, and `bot/core/probe_config.LATCH_BAN_ARMS_BY_RULE` is where that
     pairing lives. Before this, the maker drew from ONE module constant whatever tag the config
@@ -1313,7 +1024,7 @@ def adverse_ban_seconds(cooldown_s: float, per_ct: Decimal,
                         trigger_level: Decimal) -> float:
     """The SEVERITY-MULTIPLIER timed-ban length, in seconds.
 
-    ⛔ RETIRED FROM THE LIVE PATH 2026-09-01 — the probe lane now draws from `LATCH_BAN_ARMS_S`.
+    ⛔ RETIRED FROM THE LIVE PATH — the probe lane draws from `LATCH_BAN_ARMS_S`.
     Kept, and kept pinned, because it is the REVERT TARGET named by the prereg's abort rules.
 
     `per_ct` is the trip's realized-per-contract (signed), `trigger_level` is `k·hs`. Severity is
@@ -1362,18 +1073,12 @@ def _hot_slate_path() -> str:
 #: `requote`, `refused`. `poly_teardown_row.manifest_slugs` unions the `add` rows into the
 #: declared slate — without it the slug cross-check ⛔-flags every hot add as a slug the manifest
 #: never declared. Column semantics: the private design notes.
-#: ⚠️ CWD-RELATIVE, exactly like its sibling `logs/hot_settings_changes.csv` and the reader that
-#: folds it (`poly_teardown_row`): the pair has to resolve to the same file from the same launch
-#: directory, and one absolute and one relative half is how they stop meeting.
-HOT_SLATE_CHANGES_CSV = os.path.join("logs", "hot_slate_changes.csv")
+#: ⚠️ Anchored together with its reader (`fill_replay.HOT_SLATE_CHANGES`, folded by
+#: `poly_teardown_row`): both bind `tape_paths.HOT_SLATE_CHANGES_CSV`, so writer and reader name
+#: the same repo-absolute file whatever the launch directory.
+HOT_SLATE_CHANGES_CSV = tape_paths.HOT_SLATE_CHANGES_CSV
+HOT_SETTINGS_CHANGES_CSV = tape_paths.HOT_SETTINGS_CHANGES_CSV
 SLATE_RETRYABLE_METADATA = "metadata_unavailable"
-_SLATE_CHANGES_HDR = ["ts", "run_id", "epoch", "slug", "action", "size", "mode", "requote_s",
-                      # ⛔ THE ADOPTED POSITION AND ITS BASIS [mm-review 2026-09-10]. `adopt` rows
-                      # only. This is the ONLY record of a mid-run carry: the run manifest's
-                      # `carries` column is written at launch, so without these two cells
-                      # `poly_teardown_row.price_realized` replays an adopted book from FLAT and
-                      # books its first reducing fill's GROSS PROCEEDS as realized.
-                      "qty", "basis"]
 #: The CLOSED action vocabulary of that tape. `refused` is the whole FILE being voided (slug names
 #: the book that caused it, or is blank when the refusal is file-level); `epoch` is an epoch
 #: advance that changed nothing else.
@@ -1386,7 +1091,7 @@ SLATE_TOP_KEYS = frozenset({"run_id", "epoch", "updated", "requote_s", "books",
                             "apply_deadline_ts"})
 #: The quote modes a slate entry may name — `hot_quote`'s own vocabulary plus `normal`.
 SLATE_MODES = ("normal", "reduce_only", "gated")
-#: The slate-SCOPED per-book maps, popped when a book is DROPPED [continuous maker P1]. ⛔ The
+#: The slate-SCOPED per-book maps, popped when a book is DROPPED. ⛔ The
 #: durable / run-level safety maps are deliberately NOT here — `adverse_latched`,
 #: `adverse_ban_until`, `cooldown_until`, `mark_trips`, `_clock_guard_post_latched` and the basis
 #: survive a drop, so a re-add of the same book inherits the ban it earned.
@@ -1401,7 +1106,7 @@ def heartbeat_stale_after_s(requote_s: float, flatten_wait_s: float) -> float:
     copies of this arithmetic would drift, and the drifting one pages on a CORRECT shutdown.
 
     +120 s covers the teardown's delayed-verify phase (4 × 20 s), which legitimately blocks
-    between cancel-all and the flatten [mm-review C2]; the 90 s floor covers a fast cadence.
+    between cancel-all and the flatten; the 90 s floor covers a fast cadence.
     """
     return max(requote_s * 3.0 + flatten_wait_s + 120.0, 90.0)
 
@@ -1411,7 +1116,7 @@ def parse_hot_slate(raw_text: str, *, run_id: str, min_size: int,
     """(slate, None) or (None, refusal-reason) — `parse_hot_settings`' discipline verbatim:
     WHOLE-FILE-OR-NOTHING over a CLOSED schema, every value validated before anything applies.
 
-    ⛔ `run_id` IS REQUIRED HERE, unlike hot_settings [continuous maker P1]. hot_settings tolerates
+    ⛔ `run_id` IS REQUIRED HERE, unlike hot_settings. hot_settings tolerates
     an unstamped file because the launch flow writes drain overrides before the run id exists, and
     its worst unstamped outcome is one book reduce-only. A SLATE is the whole book set: an
     unstamped file from a prior evening would retire every book this run is quoting, in one apply,
@@ -1579,10 +1284,10 @@ async def carve_out_settled_books(
                 log.warning(f"settled check: {slug} status UNREADABLE — NOT settled; not "
                             f"carved to the settlement channel.")
             else:
-                # ⛔ THE STATUS GOES ON THE TAPE EVEN WHEN IT CHANGES NOTHING [C1]. Only
+                # ⛔ THE STATUS GOES ON THE TAPE EVEN WHEN IT CHANGES NOTHING. Only
                 # RESOLVED is admitted, and what a just-ended game actually reports is the
                 # measurement this line exists to collect.
-                # ⛔ IT NO LONGER SAYS "the divergence refusal stands" [2026-09-03]: a row-less
+                # ⛔ IT DOES NOT SAY "the divergence refusal stands": a row-less
                 # belief on an unresolved market is a HAND CLOSE, and `venue_close
                 # .book_hand_closes` prices or parks it after this carve. The status is still
                 # the measurement this line exists to collect.
@@ -1593,7 +1298,7 @@ async def carve_out_settled_books(
         px = (avg_entry_yes or {}).get(slug)
         if px is None or px <= _ZERO:
             px = None
-        # ⛔ `basis_source` DECIDES WHETHER THIS ROW MAY BE PRICED AUTOMATICALLY [C2]. "run"
+        # ⛔ `basis_source` DECIDES WHETHER THIS ROW MAY BE PRICED AUTOMATICALLY. "run"
         # only when the basis is this run's own fills AND there is one; a carried book, or a
         # book with no basis at all, is "reset" and `poly_settle_book --auto` refuses it.
         basis_source = "run" if (px is not None and slug not in basis_carried) else "reset"
@@ -1608,104 +1313,6 @@ async def carve_out_settled_books(
     return carved
 
 
-def mark_pnl(inv: Decimal, avg_entry: Decimal,
-             bid: Decimal, ask: Decimal) -> Decimal | None:
-    """Per-book marked P&L against the LIQUIDATION side of the live touch — a long
-    liquidates into the BID, a short covers at the ASK. Marking at the mid (or the far side)
-    flatters precisely when the book is running away, which is the moment this exists for.
-
-    None when flat (no position, no mark) — and None on an UNKNOWN BASIS [review §2]:
-    `avg_entry` is populated by this run's own fills, so an INHERITED position carries no
-    basis, and reading absence as zero marked a carried 22-lot as +<n> of gain — the
-    flattering-direction error class (`mid = 1 − best_no_bid`) on the one position class
-    nothing else watches. Absence is not a basis; the caller arms conservatively on None."""
-    if inv == _ZERO:
-        return None
-    if avg_entry <= _ZERO:
-        return None
-    if inv > _ZERO:
-        return (bid - avg_entry) * inv
-    return (avg_entry - ask) * (-inv)
-
-
-def fill_accounting(
-    prev_inv: Decimal, avg_entry: Decimal, rt_realized: Decimal, rt_closed: Decimal,
-    side: str, price: Decimal, qty: Decimal,
-) -> tuple[Decimal, Decimal, Decimal, Decimal, Optional[tuple[Decimal, Decimal]]]:
-    """Average-cost accounting for one fill, in YES space. `price` is OUR quote price: a
-    post-only GTC fills at its limit, and every recorded fill agrees (90/90 `avg_px == price`).
-    ⚠️ Not an identity by construction — the venue computes at ITS price and documents divergence
-    on a BUY_SHORT. If a divergent fill is ever recorded this accounting must follow suit; until
-    then the increment-level attribution needs the limit price, which the order-level `avgPx`
-    cannot supply.
-
-    Returns (new_inv, new_avg_entry, new_rt_realized, new_rt_closed, completed), where
-    `completed` is (realized, closed_qty) for the round trip this fill CLOSED — set when
-    inventory returns to exactly zero, and also on a through-zero crossing fill.
-    """
-    signed = qty if side == "bid" else -qty
-    new_inv = prev_inv + signed
-    if prev_inv == _ZERO or (prev_inv > _ZERO) == (signed > _ZERO):
-        # ⛔ `_ZERO` here is the NO-BASIS SENTINEL, not a basis of zero: `avg_entry` is populated
-        # by THIS run's own fills, so an INHERITED position carries none. Blending the sentinel
-        # into the average dilutes the cost basis in the FLATTERING direction and retires the
-        # unknown-basis arm forever. An unknown basis stays unknown: reset to THIS fill's price.
-        if avg_entry <= _ZERO and prev_inv != _ZERO:
-            return new_inv, price, rt_realized, rt_closed, None
-        total = prev_inv.copy_abs() + qty
-        new_avg = ((avg_entry * prev_inv.copy_abs()) + price * qty) / total
-        return new_inv, new_avg, rt_realized, rt_closed, None
-    closing = min(qty, prev_inv.copy_abs())
-    # A long reduced by a sell realizes (price − avg); a short reduced by a buy, (avg − price).
-    pnl = (price - avg_entry) * closing if prev_inv > _ZERO else (avg_entry - price) * closing
-    rt_realized += pnl
-    rt_closed += closing
-    if new_inv == _ZERO:
-        return new_inv, _ZERO, _ZERO, _ZERO, (rt_realized, rt_closed)
-    if qty > closing:
-        return new_inv, price, _ZERO, _ZERO, (rt_realized, rt_closed)
-    return new_inv, avg_entry, rt_realized, rt_closed, None
-
-
-def pick_quotes(bid: Decimal, ask: Decimal,
-                tick: Decimal) -> tuple[Decimal, Decimal, bool, bool]:
-    """(my_bid, my_ask, improved_bid, improved_ask) — join the touch, or step ONE tick inside it on
-    BOTH sides when there is ≥2 ticks of room.
-
-    ⚠️ NEVER ONE SIDE. Improving only the bid buys with sole queue priority while selling from
-    the back of the queue: the run accumulates a systematic long and stops measuring the spread
-    at all. A spread of EXACTLY two ticks is the wrinkle — both improvements land on the same
-    price, a quote that would lock against itself — so that case joins both.
-
-    ⛔ THIS IS A SECOND COPY of `scripts/poly_shadow_mm.pick_quotes`, kept deliberately: that
-    collector's import allowlist forbids it from importing any module with an order path. The two
-    are pinned EQUAL in the private suite — if they diverge, every comparison of live
-    fills against the shadow tape is meaningless.
-
-    Raises ValueError on an unusable touch or tick, so a book we cannot quote is a skipped market
-    rather than a silently wrong quote.
-    """
-    if tick <= _ZERO:
-        raise ValueError(f"unusable tick {tick}")
-    if bid <= _ZERO or ask <= bid or ask >= _ONE:
-        raise ValueError(f"unusable touch bid={bid} ask={ask}")
-    improve = (ask - bid) >= 2 * tick
-    my_bid = bid + tick if improve else bid
-    my_ask = ask - tick if improve else ask
-    if my_bid >= my_ask:
-        my_bid, my_ask, improve = bid, ask, False
-    return my_bid, my_ask, improve, improve
-
-
-#: ── THE QUOTE MODES ───────────────────────────────────────────────────────────
-#: `improve` is `pick_quotes` unchanged; `join` posts AT the touch on any side `improve` would
-#: have stepped inside. ⛔ `pick_quotes` ITSELF IS NOT PARAMETERISED — it is pinned byte-equal to
-#: `scripts/poly_shadow_mm.pick_quotes`, and a mode argument here would have to be mirrored there
-#: or the equality pin would stop meaning anything. The mode is applied by the CALLER.
-QUOTE_MODE_IMPROVE = "improve"
-QUOTE_MODE_JOIN = "join"
-QUOTE_MODES = (QUOTE_MODE_IMPROVE, QUOTE_MODE_JOIN)
-
 #: How `--rebate-step` chooses an ADDING side's size once it is judged. `floor` leaves a paying
 #: base alone, otherwise raises to `min_rebate_size(px)` or drops the side. `optimal` picks the
 #: size with the best PAID cents per contract inside the same ceiling — the venue's per-increment
@@ -1717,76 +1324,12 @@ REBATE_STEP_MODES = (REBATE_STEP_MODE_FLOOR, REBATE_STEP_MODE_OPTIMAL)
 
 #: Contracts of reach the rebate step must LEAVE UNUSED, so that a ghost fill landing after the
 #: step sized the side does not breach the reach. A ghost is at most ONE resting order of the
-#: cell's BASE size on that side ( item 1 clamps the replacement to base),
+#: cell's BASE size on that side (the ghost-replace clamp holds the replacement to base),
 #: so the reserve IS the base size — `None` means exactly that, an int overrides it with a fixed
-#: reserve. Every `_venue_breach` book since the rule shipped was stepped to the exact bound with
-#: no reserve. The reserve bounds the STEP only:
+#: reserve. `_venue_breach` books stepped to the exact bound with no reserve. The reserve bounds the STEP only:
 #: a base-size order with less headroom than `base + reserve` still goes out, judged by
 #: `_reach_permits` as before.
 REBATE_STEP_HEADROOM_CT: Optional[int] = None
-
-#: The MINIMUM declared distance, in ticks, of a PARK seat from its own touch.
-#:
-#: ⛔ IT IS A CLASS BOUNDARY, NOT A TUNING KNOB. A park seat is admitted by a battery that skips
-#: the flow-recency, queue and rebate-step gates and NARROWS the two-sided-book gate to the side
-#: the seat rests on. What makes that safe is that the seat is NOT competing for fills: it rests
-#: far enough off the touch that a fill requires the market to come to it. At 0 ticks a "park" is
-#: a touch-join under a shorter battery. Five is the smallest distance at which that is
-#: structurally true on the venue's own scoring rule (`Score = d^ticks × size`): at the
-#: a low-decay family five ticks retains almost nothing of best, while the high-decay family it is
-#: built for still retains most.
-#:
-#: ⚠️ A FLOOR on the operator's declaration, not a recommendation: `poly_prelaunch`'s park gate
-#: separately refuses a declaration whose `d^ticks_off` is negligible on the book's OWN discount.
-PARK_MIN_TICKS_OFF = 100  # placeholder — production value withheld
-
-
-def park_price(anchor: Optional[Decimal], tick: Decimal,
-               side: str, ticks_off: int) -> Decimal:
-    """The ADD price for a PARK seat: `ticks_off` ticks OFF `anchor`, on `side`.
-
-    ⛔ THIS PRICE IS FOR ADDING ONLY — never for reducing. A park seat is paid for PRESENCE, so
-    the distance is what buys the score; an EXIT is paid for getting out, and 10 ticks off the
-    touch is where an exit goes to die. The caller decides which a placement is (from the SIGN OF
-    INVENTORY, not from which side was declared) and prices a reducing placement at the RAW
-    touch. Returning ONE price and letting the caller assemble is the whole point of this shape.
-
-    ⛔ WHAT A PARK SEAT IS. Reward income is `d^(ticks from best) × size` per side per one-second
-    snapshot, with QUEUE POSITION ABSENT from the formula — so on a high-discount book (d=0.90)
-    an order ten ticks off best still scores 35% of an at-touch order and essentially never
-    fills. Presence is the product. There is no improve logic here and there never should be.
-
-    ⛔ `anchor` MUST BE THE TOUCH NET OF OUR OWN RESTING SIZE, and the side we rest on. Anchoring
-    on the RAW touch self-ratchets: once our own park order is the best bid, each cycle
-    re-derives `our price − ticks_off` and walks the seat down the book, at-touch at every step —
-    exactly the disguised at-touch seat `PARK_MIN_TICKS_OFF` exists to prevent, and invisible in
-    DRY. A net touch our own size EMPTIES is `None`: there is no market behind us to measure
-    from, so the caller HOLDS rather than inventing one.
-
-    Never anchors off the mid or the opposite side: these books run 17–40 tick spreads and are
-    routinely one-sided.
-
-    Raises ValueError on an unusable tick/side/distance/anchor, or when the resting price would
-    fall outside the tradable range — park distance is price-bounded before it is anything else.
-    """
-    if tick <= _ZERO:
-        raise ValueError(f"unusable tick {tick}")
-    if side not in ("bid", "ask"):
-        raise ValueError(f"unusable park side {side!r} — bid or ask")
-    if ticks_off < PARK_MIN_TICKS_OFF:
-        raise ValueError(f"park distance {ticks_off} ticks is below the {PARK_MIN_TICKS_OFF}-tick "
-                         f"floor — a park seat that close is a touch-join under a shorter battery")
-    if anchor is None or anchor <= _ZERO or anchor >= _ONE:
-        raise ValueError(f"park anchor (net {side} touch) is unreadable or off-range: {anchor}")
-    offset = tick * ticks_off
-    px = anchor - offset if side == "bid" else anchor + offset
-    # One whole tick of margin at each end: `(0, 1)` exclusive is the venue's range, and a
-    # resting price ON either bound is not a quote, it is a settled outcome.
-    if px < tick or px > _ONE - tick:
-        raise ValueError(f"park price {px} ({side} anchor {anchor} ∓ {ticks_off}×{tick}) is "
-                         f"outside [{tick}, {_ONE - tick}] — no {ticks_off}-tick room at this "
-                         f"price")
-    return px
 
 
 def park_order_is_stale(side: str, price: Decimal, ticks_off: int, tick: Decimal,
@@ -1794,7 +1337,7 @@ def park_order_is_stale(side: str, price: Decimal, ticks_off: int, tick: Decimal
                         bid: Optional[Decimal], ask: Optional[Decimal]) -> Optional[str]:
     """Is a resting park order too far out of position to keep HOLDING? A reason, or None.
 
-    ⛔ THE TWO CONDITIONS THAT OUTRANK "HOLD" [round-2 concern 6; round-3 concern 1]. The
+    ⛔ THE TWO CONDITIONS THAT OUTRANK "HOLD". The
     hold-in-place path exists because cancelling forfeits reward snapshots — but holding is only
     right while the order is still approximately where we meant it to be. Two ways it stops
     being, and they are NOT the same test:
@@ -1832,40 +1375,6 @@ def park_order_is_stale(side: str, price: Decimal, ticks_off: int, tick: Decimal
                 f"ask {net_ask} — more than the {ticks_off} declared; the market ran away and "
                 f"left us the best offer by a margin")
     return None
-
-
-def qty_at_price(md: Any, side: str, price: Decimal) -> Optional[Decimal]:
-    """Total quantity resting AT `price` on `side` — i.e. the queue we would be joining behind.
-
-    ⛔ None means "we could not read the book", NEVER 0. A fabricated 0 reads as front-of-queue.
-
-    Sums every level at that price rather than reading `levels[0]`: the SDK's book is a bare list
-    with no ordering contract. An improved quote correctly reads 0 — it rests alone at the front,
-    which is why the improved/joined bit has to be recorded alongside this number.
-    """
-    if not isinstance(md, dict):
-        return None
-    key = "bids" if side == "bid" else "offers"
-    levels = md.get(key)
-    if levels is None:
-        return None
-    if not isinstance(levels, list):
-        return None
-    total = _ZERO
-    try:
-        for level in levels:
-            if not isinstance(level, dict):
-                continue
-            raw_px = level.get("px")
-            if isinstance(raw_px, dict):
-                raw_px = raw_px.get("value")
-            if raw_px is None:
-                continue
-            if parse_wire(raw_px) == price:
-                total += parse_wire(level.get("qty", "0"))
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-    return total
 
 
 def net_of_self_touch(md: Any,
@@ -2046,6 +1555,21 @@ class RestingOrder:
     #: `self.resting` without having watched it being placed writes a BLANK rest column rather
     #: than a fabricated age. A 0 would read as "filled the instant it was placed".
     rest_since_ts: Optional[float] = None
+    #: [S0 + dephase]: `time.monotonic()` at the create-send instant (`client.last_sent_mono`),
+    #: and at the last `ok` REST read with a parseable cumQuantity (seeded at `sent_mono`). The
+    #: cycle tape's `audit_max_age_s` reads them; under `--audit-dephase` they GATE the audit read
+    #: (`_audit_due_at`: D2 seed, D1 only a usable read stamps). None = not sent by us.
+    sent_mono: Optional[float] = None
+    last_ok_read_mono: Optional[float] = None
+    #: `--audit-dephase`: this order's stagger phase in [0, 1), set on
+    #: first sighting in `poll_fills`; scales the seed's due offset (`_audit_due_at`).
+    audit_phase: Optional[float] = None
+    #: TAPE-ONLY, the 300 s shadow: its own last-usable-read instant
+    #: (seeded at `sent_mono`), the highest cum a WS body booked, and the cum the last usable
+    #: `poll_fills` REST read returned. Read only by `_audit_shadow`; NOTHING gates on them.
+    shadow_last_read_mono: Optional[float] = None
+    ws_cum: Decimal = _ZERO
+    rest_cum: Decimal = _ZERO
 
 
 @dataclass
@@ -2120,7 +1644,7 @@ class Fill:
     # ── ADVERSE-LATCH RULE INPUTS [cycle-4 P1] ───────────────────────────────────────────────
     # ⛔ POPULATED ON EXACTLY ONE ROW PER ARMING — the probe-lane fill whose completed round trip
     # armed the latch — and BLANK everywhere else. Blank means "this fill armed nothing", never
-    # "unknown". ⛔ `latch_ratio` NO LONGER SETS THE BAN: under the randomized rule it is a
+    # "unknown". ⛔ `latch_ratio` DOES NOT SET THE BAN: under the randomized rule it is a
     # measured COVARIATE, so do not reconstruct `latch_ban_s` from it. `latch_rule` is the
     # ASSIGNMENT MECHANISM, which is what makes a draw identifiable on a tape spanning the switch.
     # ⛔ `ts + latch_ban_s` is the SCHEDULED re-admission, NOT the observed one — an operator ack,
@@ -2132,7 +1656,7 @@ class Fill:
     latch_ban_s: Optional[float] = None
     latch_fallback: Optional[bool] = None
     latch_rule: str = ""
-    # ── THE BOOKING-INSTANT TOUCH ───────────────────────────────────────
+    # ── THE BOOKING-INSTANT TOUCH ────────────────────────────────────────────────────────────
     # ⛔⛔ BOOKING-INSTANT, NOT FILL-INSTANT: stamped when the maker DISCOVERS the fill, and ~85%
     # of rows are discovered by a REST poll one or more requote intervals after the trade. The
     # bias is not random — a passive maker is filled BECAUSE the market is about to move — so a
@@ -2202,6 +1726,38 @@ class Fill:
         return commission_verdict(self.commission_order_total)
 
 
+class _BookSmoother:
+    """ONE rolling window over EVERY maker `/book` send: `(t, ordinary)`
+    stamps. Only sends are stamped, so an idle window banks nothing: no catch-up burst."""
+
+    def __init__(self, max_sends: int = BOOK_SMOOTH_MAX_SENDS,
+                 max_ordinary: int = BOOK_SMOOTH_MAX_ORDINARY,
+                 window_s: float = BOOK_SMOOTH_WINDOW_S) -> None:
+        self.max_sends = max_sends
+        self.max_ordinary = max_ordinary
+        self.window_s = window_s
+        self.sends: collections.deque[tuple[float, bool]] = collections.deque()
+
+    def free(self, now: float) -> tuple[int, int]:
+        """(total slots free, ordinary slots free)."""
+        while self.sends and now - self.sends[0][0] >= self.window_s:
+            self.sends.popleft()
+        return (self.max_sends - len(self.sends),
+                self.max_ordinary - sum(1 for _t, o in self.sends if o))
+
+    def try_take(self, now: float, ordinary: bool, reserved_total: int = 0,
+                 reserved_ordinary: int = 0) -> bool:
+        total, ordn = self.free(now)
+        if total - reserved_total <= 0 or (ordinary and ordn - reserved_ordinary <= 0):
+            return False
+        self.sends.append((now, ordinary))
+        return True
+
+    def retry_in(self, now: float) -> float:
+        """Seconds until the oldest stamp leaves the window (the next slot can open)."""
+        return max(0.0, self.window_s - (now - self.sends[0][0])) if self.sends else 0.0
+
+
 @dataclass
 class CycleStats:
     """Rung-0 instrumentation. The question <run-id> answers is operational, not economic: can one
@@ -2242,6 +1798,8 @@ class CycleStats:
     # combined floor is validated by time series, not asserted.
     avail_mb: Optional[float] = None
     swap_free_mb: Optional[float] = None
+    #: S0 counters, folded from `PolyMaker._s0` wherever `_extra_requests` folds into `requests`.
+    s0: dict[str, int] = field(default_factory=dict)
 
     @property
     def req_per_s(self) -> float:
@@ -2287,31 +1845,6 @@ def _amount(value: Any) -> Optional[Decimal]:
         return Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         return None
-
-
-def _order_body(resp: Any) -> dict:
-    """The order object from a create/read response — tolerate {'order': {...}} and flat shapes."""
-    if not isinstance(resp, dict):
-        return {}
-    inner = resp.get("order")
-    return inner if isinstance(inner, dict) else resp
-
-
-def venue_order_id(resp: Any) -> Optional[str]:
-    """The venue's order id, or None if the response does not carry one.
-
-    ⛔ THE FIELD IS `id`. It is not `orderId` and not `order_id`, and getting this wrong is not a
-    cosmetic bug — it disables the entire maker SILENTLY: no id ⇒ `poll_fills` skips the order ⇒
-    no fill, no commission, no inventory ⇒ both caps read a permanent zero position ⇒ `_cancel`
-    never sends a cancel, so every reprice ADDS a resting order ⇒ the teardown sweep skips it and
-    the process exits printing a clean teardown over live orders.
-
-    Returns None rather than raising, because the caller must treat a missing id as
-    CANNOT-VERIFY (the order may well be resting) rather than as a failed placement.
-    """
-    body = _order_body(resp)
-    raw = body.get("id")
-    return str(raw) if raw else None
 
 
 #: The ONLY venue intents this maker ever ships, mapped to the LANE SIDE that shipped them.
@@ -2360,16 +1893,16 @@ class PolyMaker:
     #: would be shared by every instance.
     rebate_step: bool = False
     rebate_step_max: Optional[int] = None
-    #: ⛔ THE CLASS DEFAULT IS TODAY'S BEHAVIOUR [operator decision 2026-09-04]: a
-    #: `__new__`-built instance sizes by the 2026-09-03 floor rule. `__init__` replaces it.
+    #: ⛔ THE CLASS DEFAULT IS THE UNCHANGED BEHAVIOUR: a
+    #: `__new__`-built instance sizes by the floor rule. `__init__` replaces it.
     rebate_step_mode: str = REBATE_STEP_MODE_FLOOR
     #: Same rule, same reason: OFF is the fail-safe answer for a
     #: sizing rule, so a `__new__`-built instance stands nothing down.
     dust_hold: bool = False
-    #: ⛔ THE CLASS DEFAULT IS TODAY'S BEHAVIOUR. A `__new__`-built
-    #: instance quotes exactly as the maker did before the A/B existed; `__init__` replaces it.
+    #: ⛔ THE CLASS DEFAULT IS THE UNCHANGED BEHAVIOUR. A `__new__`-built
+    #: instance quotes `improve`; `__init__` replaces it.
     quote_mode: str = QUOTE_MODE_IMPROVE
-    #: ⛔ THE GAME-CLOCK GUARD's GATE, EMPTY AT CLASS LEVEL [AMENDMENT 41]. Same rule and same
+    #: ⛔ THE GAME-CLOCK GUARD's GATE, EMPTY AT CLASS LEVEL. Same rule and same
     #: reason as every default above: a `__new__`-built instance has consented to nothing, so the
     #: fail-safe answer is "guard nothing" — and `clock_guard_active` tests THIS first and returns
     #: before it reads the file or touches any of the rail's mutable state, which is why the gate
@@ -2386,11 +1919,14 @@ class PolyMaker:
     #: `__new__`-built instance stands nothing down. The 503-WALL HOLD is NOT gated on it: that
     #: one is venue-wide and asks only the clock (see `_maintenance_now`).
     maintenance_guard_slugs: Container[str] = frozenset()
-    #: ⛔ THE EMPTY-BOOK SEED's GATE, EMPTY AT CLASS LEVEL, for the two above's reasons exactly
-    #: [P1b]: `_seed_touch` tests THIS FIRST and returns before it reads any of the seed's mutable
+    #: ⛔ THE EMPTY-BOOK SEED's GATE, EMPTY AT CLASS LEVEL, for the two above's reasons exactly:
+    #: `_seed_touch` tests THIS FIRST and returns before it reads any of the seed's mutable
     #: state, so a `__new__`-built instance (the park-seat tests drive `_quote_market` on one)
     #: seeds nothing instead of raising on the quote path. ⛔ A `frozenset`, not a `set`.
     seed_last_touch_slugs: Container[str] = frozenset()
+    #: ⛔ THE BOOK SMOOTHER IS OFF AT CLASS LEVEL: every `_bs_*` access is
+    #: behind `self._bs is not None`, so a `__new__`-built instance takes no smoother branch.
+    _bs: Optional["_BookSmoother"] = None
 
     def __init__(
         self,
@@ -2419,32 +1955,31 @@ class PolyMaker:
         #: The absolute ceiling the step may raise a side to. `None` = `2 × book_size`, i.e.
         #: per-book. Every existing cap still binds on top of it — see `_rebate_step_size`.
         rebate_step_max: Optional[int] = None,
-        #: Which size the step picks inside that ceiling. `floor` (default) is byte-identical to
-        #: the 2026-09-03 rule; `optimal` maximises PAID cents per contract.
+        #: Which size the step picks inside that ceiling. `floor` (default) is the floor rule;
+        #: `optimal` maximises PAID cents per contract.
         rebate_step_mode: str = REBATE_STEP_MODE_FLOOR,
         #: OPT-IN dust-aware reducing size. Default
         #: OFF: a sub-contract residue quotes exactly as it did before. See `_quote_one`.
         dust_hold: bool = False,
-        #: `improve` (default, today's behaviour) or `join` [, prereg
-        #: the private design notes § 8]. See `QUOTE_MODES`.
+        #: `improve` (default) or `join` (prereg
+        #: the private design notes § 8). See `QUOTE_MODES`.
         quote_mode: str = QUOTE_MODE_IMPROVE,
-        #: ⛔ AMENDMENT 19c — the LATCH-ONLY CONTROL cells of this run, drawn at PICK time. See
+        #: ⛔ The LATCH-ONLY CONTROL cells of this run, drawn at PICK time. See
         #: `self.latch_off_slugs`. `None`/empty = every book latches as it always did.
         latch_off_slugs: Optional[set[str]] = None,
-        #: ⛔ AMENDMENT 41 — the books the GAME-CLOCK GUARD may stand down (the derivative seats;
-        #: see `clock_guard_active`). `None`/empty = the guard never fires, the pre-amendment
-        #: behaviour.
+        #: ⛔ The books the GAME-CLOCK GUARD may stand down (the derivative seats;
+        #: see `clock_guard_active`). `None`/empty = the guard never fires.
         clock_guard_slugs: Optional[set[str]] = None,
         #: The guard's input file. `None` → `CLOCK_GUARD_FILE` resolved AT CALL TIME, never bound
         #: here: the test sandbox redirects the module constant and a bound default escapes it.
         clock_guard_file: Optional[str] = None,
-        #: ⛔ The books that go REDUCE-ONLY inside the venue's maintenance window [operator
-        #: 2026-09-10]: the game-clock-guarded classes PLUS every in-play sports class, and
+        #: ⛔ The books that go REDUCE-ONLY inside the venue's maintenance window: the
+        #: game-clock-guarded classes PLUS every in-play sports class, and
         #: NEVER a declared non-sports fixed seat. The class → slug resolution is the launcher's
         #: (`--maintenance-guard-slugs`), never the maker's.
         maintenance_guard_slugs: Optional[set[str]] = None,
-        #: ⛔ The books whose EMPTY book may be re-seeded at their last recorded two-sided touch
-        #: [continuous maker P1b]: declared NON-SPORTS fixed seats and nothing else. The
+        #: ⛔ The books whose EMPTY book may be re-seeded at their last recorded two-sided touch:
+        #: declared NON-SPORTS fixed seats and nothing else. The
         #: class → slug resolution is the launcher's (`--seed-last-touch-slugs`), never the
         #: maker's — the maker knows no class rules, and it still requires the book to be
         #: `pinned` on the live slate before it seeds a price.
@@ -2469,13 +2004,16 @@ class PolyMaker:
         ws_audit_slug: Optional[str] = None,
         ws_seed_timeout_s: float = WS_SEED_TIMEOUT_S,
         conditional_poll: bool = False,
+        audit_dephase: bool = False,
         hot_settings_file: Optional[str] = None,
         hot_slate_file: Optional[str] = None,
+        hot_add_cap_fills: Optional[int] = None,
         requote_ab_armed: bool = False,
         order_ttl_s: float = 0.0,
         ttl_fallback: bool = True,
         ttl_csv: Optional[str] = None,
         advexit_csv: Optional[str] = None,
+        book_smoother: bool = False,
     ) -> None:
         self.client = client
         # Per-cycle book READ source. "rest" = the cache-busted `_fetch_book`; "ws" = the
@@ -2528,7 +2066,16 @@ class PolyMaker:
         # Conditional order poll — DEFAULT OFF; a run arms it explicitly (--conditional-poll)
         # per the design's rollout: shadow, then a one-market probe, then slate-wide.
         self.conditional_poll = bool(conditional_poll)
-        self._poll_seq = 0
+        self._last_forced_full_ts = 0.0     # 0 → the first successful listing is a full read
+        # `fill-audit dephase @27s` — DEFAULT OFF (`--audit-dephase`); see `_audit_due_at`.
+        self.audit_dephase = bool(audit_dephase)
+        self._audit_seq = 0                 # the golden-ratio phase counter (first sightings)
+        # Under dephase the not_found breaker counts over a rolling FORCED_FULL_S window
+        # (oid → last contradicted not_found, mono): one poll no longer reads the whole slate.
+        self._nf_window: dict[str, float] = {}
+        # The 300 s shadow's pending late fills, (oid, cum) → follow-up; each resolves within
+        # SHADOW_AUDIT_S of discovery (`_shadow_followup_tick`).
+        self._shadow_followups: dict[tuple[str, Decimal], dict[str, Any]] = {}
         self.conditional_poll_skips = 0
         # listing-vs-read cum disagreements, split by direction (see poll_fills) — the
         # evidence base for ever widening --conditional-poll past one book.
@@ -2580,6 +2127,21 @@ class PolyMaker:
         # creates has to drain by AGE to be a bound on anything.
         self._reverify_allowed: set[str] = set()
         self._reverify_plan_cycle: Optional[int] = None
+        # ── MAKER BOOK SMOOTHER — None = OFF, and OFF takes no new branch.
+        # `_bs_granted` = this cycle's planned sends (`_bs_plan`), released at each book's visit.
+        if book_smoother and self.book_source != "ws":
+            raise ValueError("REFUSING to start: the maker book smoother caps the WS path's "
+                             "REST reads; --book-source rest would leave every book dark")
+        self._bs: Optional[_BookSmoother] = _BookSmoother() if book_smoother else None
+        #: slug → ordinary? for this cycle's planned sends; released at each book's visit.
+        self._bs_granted: dict[str, bool] = {}
+        self._bs_plan_cycle: Optional[int] = None
+        #: slug → wall clock of this book's last smoother send (the B1 rotation key).
+        self._bs_last_try: dict[str, float] = {}
+        #: (slug, side) whose quote-pass guard found no slot: taped dark, never placed.
+        self._bs_held: set[tuple[str, str]] = set()
+        #: (slug, side) whose live order `_bs_darken` cancelled this cycle: taped `cancel`.
+        self._bs_pulled: set[tuple[str, str]] = set()
         # §7-4's first-real-use rung: ONE market read per cycle from fresh REST beside the ws
         # value the cycle actually used. Only runs when that slug's read really came from ws.
         self.ws_audit_slug = ws_audit_slug
@@ -2614,6 +2176,10 @@ class PolyMaker:
         # reconnect blip does not cost the whole slate's queue position.
         self._last_ws_outage = 0
         self._ws_cancel_done = False
+        # WS-fallback budget: per-episode last-service stamps (rotation + omitted staleness),
+        # and this reduced cycle's forced-REST allow-list (None outside a reduced cycle).
+        self._fb_serviced: dict[str, float] = {}
+        self._fb_rest_ok: Optional[set[str]] = None
         self._ws_disconnect_streak = 0.0
         # True when LAST cycle quoted the REDUCED set — recovery evidence from a reduced cycle is
         # only good for PROBATION; only a clean FULL-SLATE cycle truly recovers.
@@ -2627,12 +2193,24 @@ class PolyMaker:
         # REST. A RECONNECTED socket's serves stay allowed: they are the recovery evidence, and
         # blanket-skipping the cache would turn every grace into a delayed halt.
         self._ws_nearcap_grace = False
-        # Graced episodes THIS RUN — unbounded, a flapping socket is an all-night flap-ride near
-        # cap. Counted per EPISODE via the boolean below, NOT via `_ws_down_since is None`: the
-        # partial-freeze escalation sets `_ws_down_since` at the END of a cycle, so episodes
-        # entered that way never began on a None and the None-based count read 0 forever.
-        self._ws_nearcap_grace_episodes = 0
-        self._ws_grace_episode_counted = False
+        # WHAT KIND of outage episode is open — "socket_close" or "partial_freeze", None when
+        # no episode is open. ⛔ STICKY: written ONLY where `_ws_down_since` transitions None →
+        # set, so a freeze that later loses the socket keeps its kind and its original 60 s
+        # clock. Only the kind decides whether the flap budget applies.
+        self._ws_episode_kind: Optional[str] = None
+        # `time.monotonic()` at that same transition — the stamp appended to the bounce history
+        # when (and only when) the episode RECOVERS.
+        self._ws_episode_start_mono: Optional[float] = None
+        # Did THIS episode ever consume a near-cap grace? ⛔ Only graced episodes count: a
+        # sub-cap socket bounce must never spend the budget. Ungated, the
+        # window would accrue routine sub-cap bounces (including the feed's own 300 s
+        # subscription-refill bounce) and three of them would deny the grace to the first
+        # near-cap blip — a NEW false halt. Only a GRACED episode is evidence about the rail.
+        self._ws_episode_graced = False
+        # Episode-START stamps of RECOVERED socket-close episodes, pruned to the rolling window.
+        # An episode that halts at grace expiry appends NOTHING: it never recovered, so it is
+        # not evidence of a socket that comes BACK.
+        self._ws_bounce_starts: list[float] = []
         # Wall-clock of the last cycle that OBSERVED the socket down. `_cache_frozen` uses it to
         # demand a frame that POST-DATES the outage before the ws cache may serve again during a
         # near-cap grace: `connected` goes True at handshake, before any frame, and the pre-death
@@ -2661,7 +2239,7 @@ class PolyMaker:
         # operator never chose).
         self.cap_fills_by_slug = (parse_sizes(str(cap_fills), self.slugs)
                                   if self.slugs else {})
-        # MIN, not max [review r2 NIT]: this scalar is the documented-unreachable fallback
+        # MIN, not max: this scalar is the documented-unreachable fallback
         # (self.caps is keyed over self.slugs and every lookup comes from that set) — but a
         # fallback that cannot fire should still fail SAFE if a refactor ever makes it
         # reachable: an unknown book gets the tightest cap, never the loosest.
@@ -2680,12 +2258,12 @@ class PolyMaker:
         # check must see the size that will actually run, or two individually-legal files compose
         # past the anchor. Do not "clean this up" by freezing it; the suite pins it RED.
         self._launch_cap_fills = dict(self.cap_fills_by_slug)
-        # ⛔ PER-BOOK, not the slate max [M0.8 verification (a)]: the external guards are
+        # ⛔ PER-BOOK, not the slate max: the external guards are
         # per book (own reach + 25), so a small book hot-raised under the SLATE max can
         # trip ITS OWN guard and halt the whole run on a lawful overshoot — a small book hot-raised
         # under the slate max passes the slate ceiling and fires its own guard. A book may
         # never exceed the reach its own guard was sized for at launch.
-        self._launch_reach = {slug: sz * (self.cap_fills_by_slug[slug] + 1)
+        self._launch_reach = {slug: lawful_reach(sz, self.cap_fills_by_slug[slug])
                               for slug, sz in self.sizes.items()}
         #: The FLOOR under the anchor above, frozen for the process. The anchor moves in both
         #: directions, but may never fall BELOW this — a hot lowering would otherwise turn
@@ -2699,7 +2277,7 @@ class PolyMaker:
         #: books whose release is currently deferred, so the reason is announced once and not
         #: once per cycle.
         self._release_defer_announced: dict[str, str] = {}
-        # ──  v1.1: the EXTERNAL guards' REAL thresholds ────────────────────────────
+        # ── the EXTERNAL guards' REAL thresholds ──────────────────────────────────────────
         # What the launcher started each `poly_pos_guard` with. ⛔ TOLD, NEVER DERIVED:
         # re-deriving the launcher's margin here is a second implementation of a rail that
         # already has one, and the two agree only until one changes. Absent = a maker that does
@@ -2737,7 +2315,7 @@ class PolyMaker:
                                          default=self.cap + self.size)
         self.hot_quote: dict[str, str] = {}
         #: ⛔ PER-LANE HOT SETTINGS. `None` = the shared config default, which is what every
-        #: single-lane run uses and is byte-identical to the pre-2026-08-22 behaviour. A
+        #: single-lane run uses. A
         #: two-lane night MUST give each lane its own path: the parser is
         #: whole-file-or-nothing and judges every slug against the READING lane's slate, so one
         #: file shared by two slates means each lane's books are slate ADDITIONS to the other
@@ -2745,32 +2323,51 @@ class PolyMaker:
         #: through `_hot_file()` so the config default is still read at USE time, never frozen
         #: at construction.
         self.hot_settings_file: Optional[str] = hot_settings_file or None
-        self._hot_sig: tuple | None = None            # (st_mtime_ns, st_size) last SEEN
-        self._hot_announced: tuple | None = None      # last sig announced (apply OR ignore)
+        #: ⛔ IDENTITY IS THE BYTES, not `(st_mtime_ns, st_size)`: two same-size writes inside one
+        #: ext4 mtime tick share one tuple, so the second was invisible forever. This is the
+        #: sha256 of the bytes last ACTED on — applied or REFUSED alike, which is what makes a
+        #: refused document stay refused without re-parsing every cycle. `None` = nothing acted
+        #: on (also re-stamped when the file is ABSENT, so a byte-identical restore is seen).
+        self._hot_digest: str | None = None
+        self._hot_announced: str | None = None        # last digest announced (apply OR ignore)
+        #: ⛔ ONE-SHOT RE-EVALUATION, set only by an APPLIED slate: a book added this cycle makes
+        #: the SAME hot_settings bytes a different request (its entries for the new slug parsed
+        #: as slate ADDITIONS and are now lawful). Consumed by the next evaluation whatever the
+        #: outcome — absent and unreadable included, so it can never survive across cycles.
+        self._hot_rearm: bool = False
         #: ⛔ THE ACK CHANNEL for hot_settings WRITERS. Stamped into every beat so a writer can
         #: tell APPLIED from REFUSED without grepping this process's log. It cannot be read off
         #: `hot_settings_changes.csv`: that tape carries applied CHANGES only, so a legal file
         #: whose values were already current and a file the parser voided WHOLE both write nothing
         #: — the two failure directions the writer most needs to separate. LEVEL, not edge: the
-        #: read is mtime-gated, so it must persist across every unchanged cycle. `hot_file` rides
+        #: read is digest-gated, so it must persist across every unchanged cycle. `hot_file` rides
         #: along because the heartbeat FILE is shared by every lane of a mode.
         self._hot_ack: dict[str, str] = {"hot_hash": "", "hot_status": "absent",
                                          "hot_refused_why": "",
                                          "hot_file": self._hot_file()}
-        # ── HOT SLATE [continuous maker P1] ────────────────────────────────────────────────
+        # ── HOT SLATE ────────────────────────────────────────────────
         #: ⛔ PER-LANE, for hot_settings' reason and harder: this file is the whole BOOK SET, so
         #: a lane reading a sibling's file retires its own slate whole on the first apply.
         self.hot_slate_file: Optional[str] = hot_slate_file or None
         #: The slate generation. 0 at launch, +1 on every APPLIED slate file (adds, retires and a
         #: cadence change alike), stamped on every quote/fill/cycle row.
         self.slate_epoch = 0
-        self._slate_sig: tuple | None = None         # (st_mtime_ns, st_size) last SEEN
-        self._slate_announced: tuple | None = None   # last sig announced (apply OR refuse)
+        #: (sha256 of the bytes, st_mtime_ns) of the revision last ACTED on — the union, because
+        #: the reseater's metadata-retry re-trigger is an mtime touch on byte-identical content.
+        self._slate_ident: tuple[str, int] | None = None
+        #: The unreadable-but-present EPISODE currently on the tape: (exception name, errno), or
+        #: None when the last observation was readable/absent. ⛔ It gates the change-TAPE row
+        #: ONLY — never the re-read, which stays every cycle so the failure self-heals.
+        self._slate_unreadable: tuple[str, int | None] | None = None
+        #: When the standing `slate_retryable_reason` stops being worth a touch: the refused
+        #: file's own `apply_deadline_ts`.
+        self._slate_retry_until: float = 0.0
+        self._slate_announced: str | None = None     # last digest announced (apply OR refuse)
         #: The last APPLIED parse result, for the no-op test. A rewritten file with identical
         #: content and the same epoch must bump nothing and write no row — the mtime gate cannot
         #: answer that (a `cp` gives new bytes' mtime to the same bytes).
         self._slate_applied: dict | None = None
-        #: ⛔ TOLD, NEVER DERIVED [mm-review 2026-09-10]: was this run launched INSIDE the cadence
+        #: ⛔ TOLD, NEVER DERIVED: was this run launched INSIDE the cadence
         #: A/B? While it is, a slate `requote_s` change is refused whole — the A/B's reader keys
         #: its arm on the RUN (the supervisor journal's `requote_s_arm`), so a mid-run cadence
         #: change re-labels the whole day with the launch arm and silently pools two cadences
@@ -2781,7 +2378,10 @@ class PolyMaker:
         #: ⛔ THE LAUNCH `cap_fills` SCALAR, frozen. The slate schema carries NO `cap_fills` key —
         #: a hot add takes the launch scalar, so a re-add's cap is the cap the launch line chose
         #: and no slate file can widen a book's reach by naming a bigger headroom.
-        self._slate_cap_fills = self.cap_fills
+        #: `--hot-add-cap-fills` OVERRIDES it (the probe line sends the lane scalar when a launch
+        #: book declares its own cap, so a cap-2 seat never lifts every later add to cap 2).
+        self._slate_cap_fills = (self.cap_fills if hot_add_cap_fills is None
+                                 else int(hot_add_cap_fills))
         #: Books the slate has RETIRED: reduce-only until flat, then dropped. The sixth
         #: `reduce_only_now` term — never a cancel, because a retire must not forfeit the queue
         #: a still-holding book needs to work down.
@@ -2850,10 +2450,35 @@ class PolyMaker:
         # line. It is a POINTER, not a diagnosis: one number covers both "the venue is refusing
         # cancels" and "a create returned no id".
         self.replace_blocked = 0
-        # [r2] Negative cum deltas — a monotone counter went backwards, so some read lied.
+        # Negative cum deltas — a monotone counter went backwards, so some read lied.
         # Zero in every healthy run; any positive value demands a poly_order_diff pass.
         self.cum_regressions = 0
         self.state = state_store
+        # ── FEED QUARANTINE (ws_quarantine_2026-09-20 §4.3/§7) ───────────────────────────────
+        #: True = this process has STOPPED QUOTING and is holding custody of its positions.
+        #: ⛔ There is no `RECOVERED → QUOTING` edge: a quarantined process never resumes
+        #: quoting. It exits through a verified teardown and the supervisor launches a FRESH
+        #: maker, which starts with no degraded belief and no half-expired episode history.
+        self.quarantined = False
+        self.quarantine_cause: Optional[str] = None      # socket_close | partial_freeze | ...
+        self.quarantine_entered_ts: Optional[float] = None
+        self.quarantine_books: dict[str, str] = {}       # slug → why it was dark, at entry
+        self.quarantine_ticks = 0
+        #: ATTEMPTS, counted off `_extra_requests` — the maker's own counter, never outbound
+        #: HTTP: the client refuses before HTTP under a ban, so an HTTP-based count is vacuous.
+        self.quarantine_requests = 0
+        self.quarantine_escalations = 0
+        self._quarantine_escalated_ts = 0.0
+        self.quarantine_abandoned = False
+        #: The gate has RELEASED custody — T1–T3 held, or the operator abandoned. Until then
+        #: the state forbids every order; after it, today's four phases run unchanged (§4.5.2).
+        self.quarantine_released = False
+        #: Parked ids THIS tick's listing still showed ALIVE. Non-empty ⇒ `cancel_unverified`,
+        #: and ⛔ no path may report those orders as gone.
+        self.cancel_unverified: list[str] = []
+        #: Ids whose terminal `get_order` read-back has already been spent (an id disappears
+        #: from the listing at most once).
+        self._quarantine_read_back: set[str] = set()
         # ── PROBE-STATS NOTIFY CHANNEL ───────────────────────────────────────────────────────
         # ⛔ NOTIFY-ONLY, and OFF unless this is a REAL run on the PROBE lane with
         # DISCORD_PROBE_WEBHOOK_URL set. Nothing here can raise into a quote cycle and nothing
@@ -2888,14 +2513,14 @@ class PolyMaker:
                 f"ban but registers NO arms in bot/core/probe_config.py "
                 f"LATCH_BAN_ARMS_BY_RULE (registered: "
                 f"{sorted(probe_config.LATCH_BAN_ARMS_BY_RULE)}).")
-        #: ⛔ AMENDMENT 19c — THE LATCH-ONLY CONTROL CELLS, drawn at PICK time. On these books, and
+        #: ⛔ THE LATCH-ONLY CONTROL CELLS, drawn at PICK time. On these books, and
         #: only these, `_latch_rule_for` answers `LATCH_RULE_CONTROL_OFF`, which skips the
         #: adverse-latch ARMING while still evaluating the trigger and taping its row.
-        #: ⛔ EVERY LANE HONOURS IT [AMENDMENT 33, operator 2026-09-09]: the set is whatever the
+        #: ⛔ EVERY LANE HONOURS IT: the set is whatever the
         #: line named, on the probe lane and off it. ⛔ EMPTY IS THE SHIPPED STATE and it is the
         #: fail direction — a lost or unparsed label leaves a book LATCHED, never un-latched.
         self.latch_off_slugs: set[str] = set(latch_off_slugs or ())
-        #: ⛔ AMENDMENT 41 — THE GAME-CLOCK GUARD's scope. Empty is the shipped state and it is the
+        #: ⛔ THE GAME-CLOCK GUARD's scope. Empty is the shipped state and it is the
         #: fail direction in the sense that matters: an unnamed book quotes exactly as it did
         #: before, with every other rail still governing.
         self.clock_guard_slugs: set[str] = set(clock_guard_slugs or ())
@@ -2905,6 +2530,11 @@ class PolyMaker:
         self.maintenance_guard_slugs: set[str] = set(maintenance_guard_slugs or ())
         #: The window's ws-dark HOLD says itself ONCE per episode, not once per cycle.
         self._maint_hold_announced = False
+        #: Consecutive open-orders fill polls that answered 503. A success
+        #: resets it; any other exception leaves it unchanged. NOT LATCHED.
+        self._venue_503_streak = 0
+        #: First cycle the 503-evidence wall HELD; None whenever the streak resets.
+        self._maint_503_hold_since: Optional[float] = None
         #: THE EMPTY-BOOK SEED's scope — see `seed_last_touch_slugs` above. Empty = no book ever
         #: quotes off a recorded touch, which is the pre-P1b behaviour exactly.
         self.seed_last_touch_slugs: set[str] = set(seed_last_touch_slugs or ())
@@ -2941,7 +2571,7 @@ class PolyMaker:
         self._clock_guard_cache: Optional[tuple[float, dict[str, Any]]] = None
         #: The slugs currently ARMED, so each arm/disarm prints ONE line instead of one per cycle.
         self._clock_guard_armed: set[str] = set()
-        #: ⛔ POST IS LATCHED FOR THE REST OF THE RUN [mm-review 2026-09-10]. A game that is OVER
+        #: ⛔ POST IS LATCHED FOR THE REST OF THE RUN. A game that is OVER
         #: does not become not-over, so once a `state = post` row has been OBSERVED for a slug the
         #: guard stays armed even if the sidecar then dies, drops the book past its `MAX_BOOKS`
         #: cap, or goes stale — the generic "unknown never stands a book down" rule is about a
@@ -2966,7 +2596,7 @@ class PolyMaker:
         #: what the run manifest tapes (the era must be separable), and the BOOL is what decides.
         self.fractional_close = (
             self.fractional_close_mode == probe_config.FRACTIONAL_CLOSE_ON)
-        # ── LANE SCOPING of the runtime venue-inventory guard ────────────────────
+        # ── LANE SCOPING of the runtime venue-inventory guard ────────────────────────────────
         # `None` = DERIVE exactly as the START-time gate does: a non-main lane, or a LIVE sibling
         # lane, means a PAIR is possible and foreign inventory is attributable to somebody else.
         # ⛔ FAIL-CLOSED ON EVERY ERROR: an unreadable ledger derives False, i.e. the historical
@@ -3047,8 +2677,8 @@ class PolyMaker:
         #: staleness can explain.
         self.parked_cum_at_park: dict[str, Decimal] = {}
         #: oids whose TERMINAL state a read-back has positively confirmed (canceled/filled/
-        #: expired/rejected). A cancel ACK is not terminal — the venue acked the 2026-09-07 ghost
-        #: and filled it 4 s later — so only a read of the ORDER's own state retires its exposure
+        #: expired/rejected). A cancel ACK is not terminal — the venue has acked a cancel and
+        #: filled the order 4 s later — so only a read of the ORDER's own state retires its exposure
         #: from `_unresolved_exposure`. A sighting takes the confirmation back.
         self.terminal_verified: set[str] = set()
         #: oid → when we last re-issued the cancel of a sighted-alive parked order.
@@ -3071,6 +2701,13 @@ class PolyMaker:
         #: size — a strict subset of `_reach_refused`, cleared with it, read once to name the
         #: tape's `hold_cause=unresolved_cancel`.
         self._unresolved_refused: set[tuple[str, str]] = set()
+        #: (slug, side) held THIS cycle because this client's venue-budget bucket is BANNED —
+        #: `_apply_action`'s pre-send check, or a `VenueBanned` raised inside `_place` (the ban
+        #: tripped between the check and the send). Nothing left the box. Cleared at the TOP of
+        #: `_quote_market`, read once before the tape row: `hold_cause=venue_ban`.
+        self._ban_held: set[tuple[str, str]] = set()
+        #: The ban `until` last announced, so a ban logs once, not once per side per cycle.
+        self._ban_hold_logged: float = 0.0
         #: (slug, side) → the size the reach rail actually SENT this cycle, when it clamped the
         #: decided one. The tape row must report the size that went to the wire, not the size the
         #: cycle decided before the cancel moved the belief.
@@ -3079,7 +2716,7 @@ class PolyMaker:
         self._parked_alive_announced: set[tuple[str, str]] = set()
         self.parked_recancels = 0
         self.parked_alive_holds = 0
-        # ── in-run ORPHAN rail ─────────────────────────────────────────────────
+        # ── in-run ORPHAN rail ──────────────────────────────────────────────────────────
         # An ORPHAN is a venue-listed order on one of THIS RUN's slugs whose id is in NEITHER
         # `self.resting` NOR `pending_reconcile` NOR `pending_activity_recovery` — the venue is
         # holding an order no structure in this process knows about. The canonical cause is a
@@ -3108,6 +2745,12 @@ class PolyMaker:
         #: creates whose response was an ERROR — "may have rested", the one path that produces a
         #: real resting order with no `self.resting` entry. Nonzero keeps `poll_fills` reading it.
         self._orphan_suspects = 0
+        #: REWARD-OWN-SHARE: intent_id → (slug, side, price, count) of every create that raised without a venue
+        #: 4xx this run. The teardown's snapshot: nothing clears it in-run (a later sighting is
+        #: known-live FROM the sighting only), so certified closure resolves exactly this set.
+        self._unknown_intents: dict[str, tuple[str, str, Decimal, Any]] = {}
+        #: REWARD-OWN-SHARE: latched on the first failed order-event tape write (mirrored durably).
+        self._order_tape_incomplete = False
         #: times the parked-alive term WOULD have refused a side another rail had already refused.
         #: Counted apart from `parked_alive_holds` because it changed no decision.
         self.parked_alive_masked = 0
@@ -3231,9 +2874,8 @@ class PolyMaker:
         self.rt_closed: dict[str, Decimal] = {}
         self.cooldown_until: dict[str, float] = {}
         #: ⛔ RUN-LIFETIME latch, set by the adverse ROUND-TRIP rail only (the mark tripwire keeps
-        #: its wall-clock). A book in here quotes reduce-only for the REMAINDER OF THE RUN. The
-        #: A real loss is why a TIMED stand-down is not enough: the stand-down expired, the
-        #: maker resumed two-sided quoting into the SAME one-way flow and re-covered at a further
+        #: its wall-clock). A book in here quotes reduce-only for the REMAINDER OF THE RUN. A
+        #: real loss is why a TIMED stand-down is not enough: the 900 s expired, the maker resumed two-sided quoting into the SAME one-way flow and re-covered at a further
         #: loss. A timed stand-down re-arms on the clock; the FLOW that tripped the rail is what
         #: has to change, and nothing in this process can observe that it has.
         #:
@@ -3298,7 +2940,7 @@ class PolyMaker:
                 else:
                     log.info(f"adverse latch: {others} carried latch(es) for books not on this "
                              f"slate — kept, not applicable to this run")
-        # ⛔ AMENDMENT 19c — THE CONTROL-ARM / RESTORED-LATCH COLLISION. A latch restored above is
+        # ⛔ THE CONTROL-ARM / RESTORED-LATCH COLLISION. A latch restored above is
         # DURABLE, so a slug drawn into the control arm can start the night ALREADY reduce-only:
         # it would quote nothing, produce no counterfactual, and tape `latch_arm=off` — the exact
         # CENSORING this arm exists to end, arriving inside the arm and labelled as its evidence.
@@ -3325,7 +2967,7 @@ class PolyMaker:
         # P-c presence workdown: opt-in per-book set — in the plain cap-disabled one-sided state
         # the REDUCING side sizes min(|inv|, 2×size). Default empty = byte-identical quoting.
         self.presence_workdown: set[str] = set(presence_workdown or ())
-        # ── , OPT-IN, DEFAULT OFF ───────────────────────────────────────
+        # ── REBATE-STEP SIZING, OPT-IN, DEFAULT OFF ─────────────────────────────────────────
         # A book quoted at extreme prices traded through many fills and collected nothing: at those
         # prices `0.0125·p·(1−p)·size` is under the half-cent rounding boundary for the whole
         # book. This raises the ADDING side to `min_rebate_size(px)` at the price it is about to
@@ -3342,11 +2984,11 @@ class PolyMaker:
         #: (slug, side) → the last taped rebate-step state, so the log line fires once per STATE
         #: CHANGE and not once per cycle.
         self._rebate_step_state: dict[tuple[str, str], str] = {}
-        # ── , OPT-IN, DEFAULT OFF ────────────────────────────────────────────────
+        # ── DUST HOLD, OPT-IN, DEFAULT OFF ──────────────────────────────────────────────────
         # A reducing quote sized to a sub-contract residue forfeits its rebate to the venue's
         # nearest-cent-per-increment rounding while carrying the full adverse risk of resting.
         self.dust_hold = dust_hold
-        # ──  [operator-decided 2026-09-04], the QUOTE MODE, default `improve` ────
+        # ── the QUOTE MODE, default `improve` ───────────────────────────────────────────────
         # ⛔ REFUSED, NOT COERCED: an unrecognised mode is a typo in an argv the operator armed,
         # and silently falling back to `improve` would tape a run under an arm it did not run.
         if quote_mode not in QUOTE_MODES:
@@ -3359,8 +3001,8 @@ class PolyMaker:
         # attributable on the tape (`status=mark_trip`) or the mechanism ratio is confounded.
         self.trip_until: dict[str, float] = {}
         # THIS RUN's realized, starting at zero. The durable ledger is a LIFETIME number carrying
-        # PROFIT as well as loss, so a good session silently doubled the next session's loss
-        # budget. The cap now binds on BOTH: this run's own loss AND the lifetime loss-to-date
+        # PROFIT as well as loss, so on its own a good session would double the next session's
+        # loss budget. The cap binds on BOTH: this run's own loss AND the lifetime loss-to-date
         # (which floors at zero, so profit never buys budget on either axis).
         self.session_realized = _ZERO
         # Account-ledger degrade latch: ERROR on the TRANSITION into the degraded state only, so
@@ -3370,6 +3012,19 @@ class PolyMaker:
         self.cycle_index = 0
         self.should_stop = False
         self.halt_reason: Optional[str] = None
+        #: The DURABLE end reason this run stamps on its teardown certification row, set ONLY
+        #: by a run that actually CONSUMED its exact supervisor `operator_roll` permit, or by
+        #: the WS fallback window's expiry halt (`WS_FALLBACK_END_REASON`). `None`
+        #: on every other end, so the row is byte-unchanged. It is a LABEL, never an upgrade:
+        #: `certified` keeps its meaning and a failed certification stays failed.
+        self.end_reason: Optional[str] = None
+        #: Set ONLY by a consumed WARM `operator_roll` permit (`"flatten": false`): the teardown
+        #: skips its flatten phase and the residual stays in the record as the successor's carry.
+        self._skip_flatten = False
+        #: MONOTONIC start of the current durable-write outage, None when the record is
+        #: current. Drives the retry and the `DURABLE_STALE_HALT_S` bound.
+        self._durable_stale_since: Optional[float] = None
+        self._durable_stale_err: str = ""
         #: WIND-DOWN mode [set ONLY by the shim's --passive-exit-s loop after a NORMAL clock
         #: expiry — never on kill/memory/loss halts]: every book quotes reduce-only at a
         #: clamped size until flat or the wind-down deadline; the normal teardown follows.
@@ -3396,8 +3051,8 @@ class PolyMaker:
         # None = the sweep never read the venue (listing raised / never ran) — cannot-verify,
         # NOT zero. An int is the venue's actual refused-cancel count from the last sweep.
         self._sweep_refused: Optional[int] = None
-        #: What the teardown's flatten phase DID, as a value rather than as prose to grep
-        #:: `filled` (nothing left) ·
+        #: What the teardown's flatten phase DID, as a value rather than as prose to grep:
+        #: `filled` (nothing left) ·
         #: `resting_swept` (a residual remains, offered back passively) · `refused` (the venue did
         #: not corroborate belief — NOTHING was placed) · `failed` (the phase raised) · `shadow`.
         #: ⛔ Set to `failed` on ENTRY to `_teardown_flatten` and narrowed at each return, the
@@ -3408,6 +3063,11 @@ class PolyMaker:
         # Venue requests spent OUTSIDE our own book reads — placements (2 each: the guard's book
         # read plus the create) and cancels. Folded into the cycle's request count.
         self._extra_requests = 0
+        # S0: LOG-ONLY counters, folded and cleared in LOCKSTEP with
+        # `_extra_requests` (`_s0_fold`). `_s0_reprice` marks a quote-pass `_apply_action`.
+        self._s0: dict[str, int] = {}
+        self._s0_reprice = False
+        self._s0_feed_dropped_prev = 0
 
         # ⛔ A NON-REAL maker's DEFAULT tapes are its OWN (.dry.csv): dry makers constructed
         # OUTSIDE pytest wrote the real default tapes, and the schema rotation then renamed the
@@ -3439,6 +3099,10 @@ class PolyMaker:
         # counterfactual bank), so a run that never trips leaves the log tree as it found it and
         # the folding reader counts BREACHES, for which absent and empty mean the same thing.
         self._advexit_path = advexit_csv or _lane(DEFAULT_ADVEXIT_CSV)
+        # Same lane/dry scoping; created lazily on the first order event.
+        self._orders_path = _lane(DEFAULT_ORDERS_CSV)
+        # Same lane/dry scoping; created lazily on the first shadow-skipped audit read.
+        self._audit_shadow_path = _lane(DEFAULT_AUDIT_SHADOW_CSV)
         self._writers: dict[str, Any] = {}
 
     # ── lifecycle ────────────────────────────────────────────────────────────────────────────
@@ -3473,7 +3137,7 @@ class PolyMaker:
                 log.warning(f"DROPPING {slug}: tick unreadable ({tick!r}) — a defaulted tick "
                             f"misprices silently, so this market is not quoted at all")
                 continue
-            # ⛔ THE SAME ADD TABLE A HOT ADD RUNS [continuous maker P1]. On this path every write
+            # ⛔ THE SAME ADD TABLE A HOT ADD RUNS. On this path every write
             # is idempotent (the constructor already built the maps from argv), which is the
             # point: a field only one of the two paths sets is a field a re-added seat is missing.
             await self._admit_book(slug, self._launch_entry(slug), tick, min_qty, launch=True)
@@ -3485,8 +3149,8 @@ class PolyMaker:
         # frozen legacy era. A header-only tape is a REAL ZERO, which is the distinction those
         # rails are built on. It goes through `_writer`, so a restart still EXTENDS the tape and a
         # schema mismatch still freeze-rotates.
-        for _path, _hdr, _tag in ((self._quote_path, _QUOTE_HDR, "epoch"),
-                                  (self._cycle_path, _CYCLE_HDR, "epoch"),
+        for _path, _hdr, _tag in ((self._quote_path, _QUOTE_HDR, "bookframe"),
+                                  (self._cycle_path, _CYCLE_HDR, "bsmooth"),
                                   (self._fill_path, _FILL_HDR, "epoch")):
             self._writer(_path, _hdr, rotate_tag=_tag)
         if self.order_ttl_s > 0:
@@ -3498,6 +3162,11 @@ class PolyMaker:
         # would open that record — run_id, clean_exit=False, the armed window opswatch reads — up
         # to `ws_seed_timeout_s` before the first order intent exists.
         await self._seed_ws_cache()
+        # ⛔ NO READABLE TICK = THE SHIM'S PRE-ORDER REFUSAL, SO NO RECORD IS OPENED. `begin_run`
+        # here would leave clean_exit=False with no manifest row and no end_run, and the next
+        # launch could not replay the seats' basis.
+        if self.slugs and not self.ticks:
+            return
         if self.state is not None and self.real:
             # `self.inventory` at this moment IS the recovery-verified view [design v2 §B]:
             # the shim seeds accepted carries into it BEFORE prepare() and nothing else has
@@ -3506,7 +3175,7 @@ class PolyMaker:
             self.state.begin_run(self.run_id, mode="real", loss_cap=self.loss_cap,
                                  tickers=list(self.ticks), inventory=dict(self.inventory),
                                  carried_off_slate=dict(self.carried_off_slate))
-            # THE EMPTY-BOOK SEED's memory, restored [P1b]. ⛔ AFTER `begin_run` — it replaces
+            # THE EMPTY-BOOK SEED's memory, restored. ⛔ AFTER `begin_run` — it replaces
             # `_raw` wholesale (carrying this map forward itself), so reading before it would
             # load the same bytes and reading a field it dropped would load nothing. Scoped to
             # the seed-eligible slugs: a record can outlive a seat's declaration, and a slug the
@@ -3590,9 +3259,9 @@ class PolyMaker:
         Exists so the startup rebate check can run BEFORE any order is placed — doing it with a
         real `run_cycle` would print "these markets earn nothing" after the money was committed.
 
-        ⛔ CACHE FIRST BECAUSE THE SWEEP IS WALL TIME ON THE LAUNCH PATH: paced REST for a whole
-        slate cost a minute before cycle 1 and blew the launch child's drain-ack budget, which
-        SIGTERM'd the maker. `prepare()` has
+        ⛔ CACHE FIRST BECAUSE THE SWEEP IS WALL TIME ON THE LAUNCH PATH: paced REST for 27 books
+        cost 68 s before cycle 1 and blew
+        the launch child's 60 s drain-ack budget, which SIGTERM'd the maker. `prepare()` has
         already seeded the WS cache for every seated slug, and the read-only rebate warning this
         feeds is not a money rail — the quote rail's own OR-rule (`_ws_book_servable`) is ample
         evidence for it.
@@ -3615,10 +3284,14 @@ class PolyMaker:
                 rest.append(slug)
         log.warning(f"startup touches: {len(out)} from the WS cache, {len(rest)} over REST at "
                     f"1/{STARTUP_TOUCH_PACE_S}s (~{len(rest) * STARTUP_TOUCH_PACE_S:.0f}s)")
+        if self._bs is not None:
+            # SMOOTHER: books holding a carried position are read first.
+            rest.sort(key=lambda s: self.inventory.get(s, _ZERO) == _ZERO)
         for index, slug in enumerate(rest):
             if index:
                 await asyncio.sleep(STARTUP_TOUCH_PACE_S)
             await self._pace(index, start)
+            await self._bs_wait(slug)        # SMOOTHER: priority, waits for a slot, never skips
             try:
                 book = await self.client._fetch_book(slug, fresh=True)
             except Exception as exc:
@@ -3731,12 +3404,11 @@ class PolyMaker:
         # ⛔ THE SAME HEADROOM THE GUARD USES: `_unresolved_exposure`, not
         # `_parked_alive_size`. The sighted-alive set is a SUBSET of the unresolved one, so this
         # term binds strictly earlier: parked-alive binds only after a read-back caught the ghost
-        # trading, and the 2026-09-07 ghost filled before any read saw it. The sighted-alive gate
+        # trading, and a ghost can fill before any read sees it. The sighted-alive gate
         # at the end of `_quote_one` is kept as it is — it still owns the `parked_alive_exposure`
         # stand-down, which is about orders the venue has CONTRADICTED us on, not merely unknown.
-        # ⛔ THE RESERVE IS PART OF THE SAME EXPRESSION [2026-09-08]. Sizing to the EXACT bound
-        # means any ghost fill breaches; every `_venue_breach` book since 09-01 was sized this
-        # way. `REBATE_STEP_HEADROOM_CT` (default: the cell's base) keeps one ghost's worth of
+        # ⛔ THE RESERVE IS PART OF THE SAME EXPRESSION. Sizing to the EXACT bound
+        # means any ghost fill breaches. `REBATE_STEP_HEADROOM_CT` (default: the cell's base) keeps one ghost's worth of
         # reach free.
         # ⛔ AND IT NEVER FALLS BELOW `base`. At the
         # deployed lane an unclamped reserve puts the ceiling AT or BELOW base, which both modes read as
@@ -3744,7 +3416,7 @@ class PolyMaker:
         # sides and cancels what rests, darking the book for the run (measured on the favourite side of
         # sports books). The reserve bounds the RAISE, never PRESENCE: `ceiling == base` means "no
         # raise available", `_rebate_step_size` answers `reserved` at base, and the base order
-        # goes out judged by `_reach_permits` exactly as before.
+        # goes out judged by `_reach_permits`.
         reserve = base if REBATE_STEP_HEADROOM_CT is None else REBATE_STEP_HEADROOM_CT
         ceiling = max(base, min(ceiling, int(Decimal(reach) - inv.copy_abs()
                                              - self._unresolved_exposure(slug, side)) - reserve))
@@ -3754,19 +3426,19 @@ class PolyMaker:
             ceiling = min(ceiling,
                           base + max(0, int(Decimal(self.max_total_contracts)
                                             - self.gross_exposure)))
-        # ⛔ THE BOOK'S OWN CAP ROOM IS A TERM TOO [incident]: `_quote_one` clamps every
+        # ⛔ THE BOOK'S OWN CAP ROOM IS A TERM TOO: `_quote_one` clamps every
         # ADDING side to `cap − |inv|` (whole contracts held, the same sub-contract carve-out), so
         # a raise above that room would be cut back afterwards and the step would tape a size it
         # never rested. Answering it here means the state is `reserved`, not a silent trim.
         # ⛔ AND IT SITS OUTSIDE THE `max(base, ...)` FLOOR DELIBERATELY: a room UNDER `base` must
         # read as "no raise available" — `_rebate_step_size` returns `base, "reserved"` on
         # `ceiling <= base` and the base order still goes out, cut to the room by that clamp.
-        # `skipped` would dark the side, which no sizing reserve may do (the 2026-09-08 BLOCKING).
+        # `skipped` would dark the side, which no sizing reserve may do.
         return min(ceiling, self.caps.get(slug, self.cap) - int(inv.copy_abs()))
 
     def _rebate_step_optimal(self, slug: str, side: str, px: Decimal, base: int,
                              inv: Decimal) -> tuple[int, str, int]:
-        """`optimal` mode [operator decision 2026-09-04]: RECOVER THE ROUNDED-DOWN CENT, and
+        """`optimal` mode: RECOVER THE ROUNDED-DOWN CENT, and
         nothing else. The SMALLEST size in `(base, ceiling]` whose paid cents reach
         `paid(base) + 1`, or `base` unchanged.
 
@@ -3794,8 +3466,9 @@ class PolyMaker:
         § maker rebate; `predicted_rebate`'s ⛔ CORRECTED block). This objective is EXACT only
         for a full-clip fill — a nibble takes its own rounding, and the raised size buys the
         extra exposure whether or not the clip that lands earns the extra cent. Measured on the
-        fills tape: most fills, mid-band and edge alike, took the WHOLE resting size
-        (`filled_qty >= size`). So the gain is realised on most fills and
+        probe fills tape (2026-08-29..09-04):
+        77.6% of mid-band fills (0.10<p<0.90, n=2,584) and 76.6% of edge fills (n=555) took the
+        WHOLE resting size (`filled_qty >= size`). So the gain is realised on ~78% of fills and
         the exposure is carried on 100% of them — size the ceiling on that, never on the
         sawtooth alone.
 
@@ -3857,7 +3530,7 @@ class PolyMaker:
         """Record the LATEST per-order commission total and pass it through unchanged —
         the tape column and the session context stay byte-identical by construction.
 
-        ⛔ AND BOOK THE DURABLE DELTA [AMENDMENT 30]: the cap binds on OVERALL, so the venue's
+        ⛔ AND BOOK THE DURABLE DELTA: the cap binds on OVERALL, so the venue's
         own read-back has to reach the ledger the same way a price fill does. Per-order totals
         are CUMULATIVE and last-per-order wins, so the delta is `new − old` (sign-flipped: the
         venue sends a rebate negative). A fill whose read-back is missing (`total is None`) books
@@ -3866,13 +3539,17 @@ class PolyMaker:
             delta = total - self._order_commissions.get(order_id, _ZERO)
             self._order_commissions[order_id] = total
             if delta != _ZERO and self.state is not None and self.real:
-                self.state.add_rebate(-delta)
+                # Through the episode helper: an unguarded raise here lands INSIDE `_book_fill`.
+                # `_raw["rebate_realized"]` accrues even on a failed write, so the next write
+                # that lands flushes it — never re-call `add_rebate`, which would double it.
+                _st = self.state
+                self._durable_write(f"{order_id}:rebate", lambda: _st.add_rebate(-delta))
         return total
 
     @property
     def session_rebate(self) -> Decimal:
         """Σ of the LAST commission total per order, sign-flipped (venue sends rebates
-        negative). ⛔ SINCE AMENDMENT 30 THIS IS A RAIL INPUT: it is the session axis of
+        negative). ⛔ THIS IS A RAIL INPUT: it is the session axis of
         `_loss_cap_breach` (OVERALL = price + realized rebate), not merely message context."""
         return -sum(self._order_commissions.values(), _ZERO)
 
@@ -4024,7 +3701,7 @@ class PolyMaker:
         half-written (it is not — `write_latest` is tmp + `os.replace` — but a truncated file must
         still not raise here) or owned by a process that died. None of that may raise inside a
         quote cycle, and none of it may stand a book down: the guard is an ADDITION to the rails
-        that already govern, so its absence is the pre-amendment behaviour.
+        that already govern, so its absence is the unguarded behaviour.
         """
         path = self.clock_guard_file or CLOCK_GUARD_FILE
         try:
@@ -4065,7 +3742,7 @@ class PolyMaker:
 
     def clock_guard_active(self, slug: str) -> bool:
         """Is this book in its game's FINAL STRETCH — reduce-only on the GAME's clock?
-        [AMENDMENT 41, operator 2026-09-10; see the constants for the run that bought it.]
+        (See the constants for why.)
 
         Answers False for every book `--clock-guard-slugs` does not name, and False on ANY
         uncertainty: no snapshot, no row for this slug, a row older than `CLOCK_GUARD_STALE_S`, a
@@ -4073,8 +3750,8 @@ class PolyMaker:
         or a sport with no clock rule and a game that is not yet `post`.
 
         ⛔ UNKNOWN IS NEVER A STAND-DOWN — the alternative arms on a state nobody has observed.
-        ⛔ …EXCEPT that `post`, ONCE OBSERVED, LATCHES for the rest of the run [mm-review
-        2026-09-10]. It is the one monotone state: a game that is over does not become not-over, so
+        ⛔ …EXCEPT that `post`, ONCE OBSERVED, LATCHES for the rest of the run. It is the one
+        monotone state: a game that is over does not become not-over, so
         a snapshot that afterwards goes stale, drops the book past the recorder's `MAX_BOOKS` cap
         or disappears entirely must not re-admit a resolved book to full quoting. The staleness
         rule governs every state we have NOT yet seen.
@@ -4089,7 +3766,7 @@ class PolyMaker:
         """
         if slug not in self.clock_guard_slugs:
             return False
-        # ⛔ POST IS LATCHED, AND IT IS CHECKED BEFORE THE FILE [mm-review 2026-09-10]: `post` is
+        # ⛔ POST IS LATCHED, AND IT IS CHECKED BEFORE THE FILE: `post` is
         # the one monotone state, so a snapshot that later goes stale, loses the book or vanishes
         # must NOT re-admit a resolved book to full quoting. No re-read, no per-slug line.
         if slug in self._clock_guard_post_latched:
@@ -4148,11 +3825,11 @@ class PolyMaker:
 
     def maintenance_guard_active(self, slug: str, now: Optional[float] = None) -> bool:
         """Is this book in the DEFENSIVE MAINTENANCE POSTURE — reduce-only because the venue is
-        inside its weekly maintenance window? [OPERATOR POLICY 2026-09-10.]
+        inside its weekly maintenance window?
 
         The window is RESERVED, not always used: when it IS used the venue cancels every open
         order, 503s every request and reopens with EMPTY books, and a fresh position opened into
-        that is unmanageable for up to four hours. The policy is therefore to keep QUOTING but
+        that is unmanageable for up to two hours. The policy is therefore to keep QUOTING but
         with minimal exposure on the books whose price can move inside the window — the
         game-clock-guarded classes plus every in-play sports class, `--maintenance-guard-slugs`.
         Declared non-sports fixed seats are deliberately NOT named: they
@@ -4171,11 +3848,12 @@ class PolyMaker:
                         maintenance_guard: Optional[bool] = None) -> bool:
         """THE reduce-only LANE predicate: wind-down, this book's calendar pull, the hot
         `quote: reduce_only` lane, the GAME-CLOCK GUARD, the MAINTENANCE POSTURE, the hot slate's
-        RETIRE, or a periodic-VERIFY MISMATCH. These seven share the wind-down TREATMENT (clamped
+        RETIRE, a periodic-VERIFY MISMATCH, or a STALE DURABLE RECORD. These eight share the
+        wind-down TREATMENT (clamped
         size, reducing side only, a flat book quotes nothing); the stand-downs in `in_cooldown`
         clamp SIDES only, which is why they are a separate question and not an eighth term here.
 
-        ⛔ THE CLOCK GUARD BELONGS HERE AND NOT IN `in_cooldown` [AMENDMENT 41]: `in_cooldown`'s
+        ⛔ THE CLOCK GUARD BELONGS HERE AND NOT IN `in_cooldown`: `in_cooldown`'s
         flat-book predicate deliberately does NOT stand a FLAT book down (no mark left to protect,
         and its one writer is the mark tripwire), while the whole point of this rail is to stop a
         flat book OPENING a position into a final whistle. Putting it there would have made it
@@ -4195,24 +3873,31 @@ class PolyMaker:
             maintenance_guard = self.maintenance_guard_active(slug)
         return bool(self.winddown or pulled
                     or self.hot_quote.get(slug) in ("reduce_only", "gated")
-                    # ⛔ `gated` IS THE DRAINED LANE AT ADMIT [2026-09-11]: a reseated
+                    # ⛔ `gated` IS THE DRAINED LANE AT ADMIT: a reseated
                     # burst-gated book rests reduce-only until the gate's own hot_settings
-                    # `quote` write replaces it — before this it quoted two-sided for the
+                    # `quote` write replaces it — otherwise it quotes two-sided for the
                     # ~15 s between the WS frame and the gate's claim.
                     or clock_guard or maintenance_guard
-                    # ⛔ THE SIXTH TERM [continuous maker P1]: a book the hot slate RETIRED. Same
+                    # ⛔ THE SIXTH TERM: a book the hot slate RETIRED. Same
                     # clamp path as wind-down — reducing side only, size clamped to inventory, a
                     # flat book quotes nothing — and deliberately NOT a cancel: the retiring book
                     # still needs its queue seniority to work the inventory down.
                     # `getattr`: a maker is not always built by `__init__` (see `_tape_map`), and
                     # a rail may never raise on a map only the constructor seeds.
                     or slug in getattr(self, "_slate_retiring", ())
-                    # ⛔ THE SEVENTH TERM [continuous maker P1b]: the periodic independent verify
+                    # ⛔ THE SEVENTH TERM: the periodic independent verify
                     # found the VENUE disagreeing with belief on this book. Same clamp path as
                     # wind-down, and it clears only on the NEXT verify that reads it clean — not
                     # on a timer, because nothing but a fresh venue read is evidence. A FAILED
                     # verify never puts a slug in here (cannot-verify ≠ mismatch).
-                    or slug in getattr(self, "_verify_reduce_only", ()))
+                    or slug in getattr(self, "_verify_reduce_only", ())
+                    # ⛔ THE EIGHTH TERM:
+                    # the durable record is STALE — a write failed and has not come back. NO NEW
+                    # EXPOSURE the file has not seen: exits and the flatten still work (that is
+                    # what this treatment is), but nothing may open or add while a kill would
+                    # strand it. Slate-wide, not per book: the failure is the FILE's.
+                    # `getattr`: a maker is not always built by `__init__` (see `_tape_map`).
+                    or getattr(self, "_durable_stale_since", None) is not None)
 
     def in_cooldown(self, slug: str) -> bool:
         """Is this book STOOD DOWN — reduce-only until a deadline or an ack?
@@ -4228,8 +3913,8 @@ class PolyMaker:
         adding a second writer must revisit the predicate in the same change. (`adverse_cooldown_s`
         is the shared DURATION, not a second writer.)
 
-        ⛔ THE TRIPWIRE ARM IS INVENTORY-CONDITIONAL — a FLAT book is not stood down by it
-        [F5(a)]. Once the book is flat there is no mark left to protect, while the stand-down
+        ⛔ THE TRIPWIRE ARM IS INVENTORY-CONDITIONAL — a FLAT book is not stood down by it.
+        Once the book is flat there is no mark left to protect, while the stand-down
         still costs 100% of both income channels (`_reduce_only(0)` is `(False, False)`, so the
         book quotes NEITHER side and prevents ZERO loss). The deadline is deliberately NOT erased
         here — it is the tape's own record, and a book that re-accumulates inside the window is
@@ -4271,7 +3956,7 @@ class PolyMaker:
         return True
 
     def _latch_rule_for(self, slug: str) -> str:
-        """This BOOK's adverse-latch rule this run [AMENDMENT 19c].
+        """This BOOK's adverse-latch rule this run.
 
         ⛔ PER-CELL, BECAUSE THE CONTROL ARM IS PER-CELL. `self._probe_latch_rule` is the run's
         registered rule; a slug drawn into the control arm at pick time answers
@@ -4279,7 +3964,7 @@ class PolyMaker:
         registered rule. That WITHIN-NIGHT contrast IS the experiment — a whole-run off switch
         would compare nights, which is the confound the prereg exists to avoid.
 
-        ⛔ OFF-PROBE it answers `off` only for a slug the LINE named [AMENDMENT 33]:
+        ⛔ OFF-PROBE it answers `off` only for a slug the LINE named:
         `_probe_latch_rule` is `""` there, so every other book keeps the main lane's own
         run-lifetime rail, unchanged.
         """
@@ -4432,7 +4117,7 @@ class PolyMaker:
         """⛔ THE ONE PLACE every downstream anchor is re-derived from the running config.
 
         Called after a hot file applies, and again beside every venue-inventory refresh. The
-         hazard is a raise that moves one consumer and leaves the rest sized for the launch
+        hazard is a raise that moves one consumer and leaves the rest sized for the launch
         config — a guard halting on lawful inventory. What moves here, or nowhere:
 
           · `self.caps` / `self.cap` / `self.size` — the per-book reduce-only trigger and the
@@ -4446,7 +4131,7 @@ class PolyMaker:
             so after raise→lower an unstamped file re-raised into the band with NO rail run, and
             `_venue_breach` kept the raised threshold for the rest of the process.
           · `self._launch_reach_unknown` — the bound on FOREIGN rows (the slate MINIMUM per-book
-            reach since 2026-09-09), left frozen on purpose: our own raise says nothing about
+            reach), left frozen on purpose: our own raise says nothing about
             somebody else's position.
           · `self.max_total_contracts` — NOT re-derived: it is never hot.
 
@@ -4459,7 +4144,7 @@ class PolyMaker:
         self.cap = max(self.caps.values(), default=self.cap)
         self.size = max(self.sizes.values(), default=self.size)
         for slug, sz in self.sizes.items():
-            live_reach = sz * (self.cap_fills_by_slug[slug] + 1)
+            live_reach = lawful_reach(sz, self.cap_fills_by_slug[slug])
             anchor = self._launch_reach.get(slug, live_reach)
             if live_reach > anchor:
                 self._launch_reach[slug] = live_reach
@@ -4490,7 +4175,7 @@ class PolyMaker:
         (cycle top, venue refresh) can re-attempt a deferred release without recomputing
         `self.caps` every cycle."""
         for slug, sz in self.sizes.items():
-            self._maybe_release_anchor(slug, sz * (self.cap_fills_by_slug[slug] + 1))
+            self._maybe_release_anchor(slug, lawful_reach(sz, self.cap_fills_by_slug[slug]))
 
     def _defer_release(self, slug: str, anchor: int, why: str) -> None:
         """Say ONCE why a raised anchor is still wide. A rail that goes quiet is
@@ -4578,43 +4263,60 @@ class PolyMaker:
         overrides = today's behavior; file REMOVAL is not a revert (the running config
         persists — reverting would be a config change nobody wrote down).
 
-        Change detection keys on `(st_mtime_ns, st_size)` — two writes in one mtime tick are
-        invisible forever — and the announce-once cache keys on the same tuple, so an ignored
-        file complains exactly once per edit. Whole-file-or-nothing lives in the parser."""
-        import os as _os
+        Change detection keys on `sha256(bytes)` — the file's OWN identity, which the ack
+        already publishes — in TWO stages: stage 1 reads the bytes and returns on an unchanged
+        digest, stamping nothing (the ack is an instance attribute the beat republishes, so the
+        prior verdict persists verbatim); stage 2 parses and applies or refuses, and records the
+        digest as ACTED-ON either way. A `(st_mtime_ns, st_size)` gate used to sit here and could
+        not see two same-size writes in one ext4 mtime tick. The announce-once cache keys on the
+        same digest, so an ignored file complains exactly once per edit. Whole-file-or-nothing
+        lives in the parser."""
         from bot.core.hot_settings import parse_hot_settings
         path = self._hot_file()
-        try:
-            st = _os.stat(path)
-        except OSError:
-            # ⛔ ABSENT, not "applied" and not "refused". File REMOVAL is documented as
-            # not-a-revert, so the running config persists — but a writer polling the beat must
-            # see there are no bytes to hold a verdict on, or it waits forever.
-            self._stamp_hot_ack("absent", "", "")
-            return
-        sig = (st.st_mtime_ns, st.st_size)
-        if sig == self._hot_sig:
-            return
-        self._hot_sig = sig
+        # ── STAGE 1: bytes → digest, and nothing else on the unchanged path ────────────────
         try:
             with open(path) as fh:
                 raw = fh.read()
+        except FileNotFoundError:
+            # ⛔ ABSENT, not "applied" and not "refused". File REMOVAL is documented as
+            # not-a-revert, so the running config persists — but a writer polling the beat must
+            # see there are no bytes to hold a verdict on, or it waits forever.
+            # ⛔ AND THE ACTED DIGEST IS CLEARED: `_archive_hot_settings` renames the file away,
+            # and a byte-identical restore from `expired_hot_settings/` would otherwise match a
+            # stranded digest, return at stage 1, and leave the ack at `absent` forever — which
+            # aborts a drained launch in `await_drain_ack`.
+            self._hot_digest = None
+            self._hot_rearm = False          # consumed, never held across cycles
+            self._stamp_hot_ack("absent", "", "")
+            return
         except OSError as exc:
             # The hash stays EMPTY: we never got the bytes, so there is nothing to name. A
             # writer reads this as refused-and-unidentified, which is the honest answer.
+            self._hot_rearm = False          # consumed, never held across cycles
             self._stamp_hot_ack("refused", "", f"unreadable ({type(exc).__name__})")
-            if sig != self._hot_announced:
-                self._hot_announced = sig
+            if self._hot_announced != "":
+                self._hot_announced = ""
                 log.warning(f"⚠️ hot_settings UNREADABLE ({type(exc).__name__}) — running "
                             f"config unchanged")
             return
         # Hashed off the bytes ALREADY READ — never a second open. A re-read could hash a
         # different revision than the one that was parsed.
         digest = _hashlib.sha256(raw.encode("utf-8", "surrogateescape")).hexdigest()
+        if digest == self._hot_digest and not self._hot_rearm:
+            # ⛔ STAMP NOTHING HERE. `await_drain_ack` requires hot_status == "applied" AND
+            # hot_hash == its digest; re-stamping a literal on this path would let a REFUSED
+            # file ack as applied and run a drained start two-sided. The standing ack persists
+            # on its own. No `json.loads`, no `_loss_cap_breach`, no kwargs.
+            return
+        # ── STAGE 2: a changed digest, or the slate carve-out re-arm ───────────────────────
+        # Recorded as ACTED-ON before the verdict: a refusal must stay refused (a broken file
+        # refuses ONCE, not every 4 s), and only a new writer act re-opens the question.
+        self._hot_digest = digest
+        self._hot_rearm = False
         changes, why = parse_hot_settings(
             raw, slate_sizes=self.sizes, launch_cap_fills=self._launch_cap_fills,
             launch_reach=self._launch_reach, min_size=MIN_SIZE, run_id=self.run_id,
-            # ──  v1.1: everything a RAISE is judged against ────────────────────
+            # ── everything a RAISE is judged against ──────────────────────────────────
             # Each one is LIVE at the moment of the read, not a launch snapshot — a raise judged
             # on stale inputs is the whole hazard.
             running_cap_fills=self.cap_fills_by_slug,
@@ -4627,14 +4329,14 @@ class PolyMaker:
             # only runs when the hot file's (mtime, size) changed. Do not move it into the quote
             # loop.
             loss_cap_ok=self._loss_cap_breach() is None,
-            # ⛔ THE DROPPED BOOKS [continuous maker P1]. Ever-quoted minus still-registered: a
+            # ⛔ THE DROPPED BOOKS. Ever-quoted minus still-registered: a
             # level-triggered hot file still names them, and without this the FIRST drop of the
             # night would void every later hot_settings edit whole.
             retired=self._ever_slugs - set(self.sizes))
         if changes is None:
             self._stamp_hot_ack("refused", digest, why or "refused")
-            if sig != self._hot_announced:
-                self._hot_announced = sig
+            if digest != self._hot_announced:
+                self._hot_announced = digest
                 log.warning(f"⚠️ hot_settings IGNORED ({why}) — running config unchanged, "
                             f"whole-file-or-nothing")
             return
@@ -4642,7 +4344,7 @@ class PolyMaker:
         # value already current" case: the file was legal and adopted whole. Gating this on
         # `applied` being non-empty would report a legal no-op file as unacknowledged.
         self._stamp_hot_ack("applied", digest, "")
-        self._hot_announced = sig
+        self._hot_announced = digest
         import csv as _csv
         applied = []
         for slug, spec in changes.items():
@@ -4712,8 +4414,8 @@ class PolyMaker:
             return
         self._rederive_anchors()
         try:
-            new_file = not _os.path.exists("logs/hot_settings_changes.csv")
-            with open("logs/hot_settings_changes.csv", "a", newline="") as fh:
+            new_file = not os.path.exists(HOT_SETTINGS_CHANGES_CSV)
+            with open(HOT_SETTINGS_CHANGES_CSV, "a", newline="") as fh:
                 w = _csv.writer(fh)
                 if new_file:
                     w.writerow(["ts", "run_id", "slug", "key", "old", "new"])
@@ -4733,7 +4435,7 @@ class PolyMaker:
                     if key == "size" else "")
             log.warning(f"🔧 HOT {slug} {key}: {old} → {new}{note}")
 
-    # ── hot slate [continuous maker P1] ──────────────────────────────────────────────────────
+    # ── hot slate ──────────────────────────────────────────────────────
 
     def _slate_file(self) -> str:
         """THIS lane's hot-slate path — resolved on every call, like `_hot_file()`."""
@@ -4778,13 +4480,22 @@ class PolyMaker:
             log.warning(f"hot_slate change-tape write FAILED ({exc!r}) — {action} {slug} APPLIED "
                         f"but UNRECORDED; the run scores [slate-changed, unscored]")
 
-    def _refuse_slate(self, digest: str, why: str, sig: tuple, *, slug: str = "",
-                       retryable_reason: str = "") -> None:
-        """Void the WHOLE file: nothing applied, the epoch unmoved, one line per edit."""
+    def _refuse_slate(self, digest: str, why: str, *, slug: str = "",
+                       retryable_reason: str = "", tape: bool = True) -> None:
+        """Void the WHOLE file: nothing applied, the epoch unmoved, one line per edit.
+
+        Signed with the DIGEST of the refused bytes (`""` when they were never read), which is
+        what keeps the warning to one line per edit now that identity is the content.
+
+        `tape=False` suppresses the change-tape row only (the ack still stamps): the unreadable
+        path re-reads every cycle and has no digest to key on, so the tape would otherwise carry
+        one identical `refused` row per cycle for the life of the failure. The tape is evidence,
+        not an error log — one row per EPISODE."""
         self._stamp_slate_ack("refused", digest, retryable_reason=retryable_reason)
-        self._tape_slate_change("refused", slug)
-        if sig != self._slate_announced:
-            self._slate_announced = sig
+        if tape:
+            self._tape_slate_change("refused", slug)
+        if digest != self._slate_announced:
+            self._slate_announced = digest
             log.warning(f"⚠️ hot_slate IGNORED ({why}) — the running slate is unchanged, "
                         f"whole-file-or-nothing")
 
@@ -4851,8 +4562,8 @@ class PolyMaker:
         # external per-book guards were sized against, and a re-add may not move them. The
         # pre-flight refuses an add whose reach would exceed an anchor that already exists.
         self._launch_cap_fills.setdefault(slug, cap_fills)
-        self._launch_reach.setdefault(slug, size * (cap_fills + 1))
-        self._launch_reach0.setdefault(slug, size * (cap_fills + 1))
+        self._launch_reach.setdefault(slug, lawful_reach(size, cap_fills))
+        self._launch_reach0.setdefault(slug, lawful_reach(size, cap_fills))
         # The reach anchor may not be RELEASED until a LATER cycle has run — same rule as a hot
         # resize, for the same reason (an order placed under the old config can still be resting).
         self._resize_cycle[slug] = self.cycle_index
@@ -4899,16 +4610,17 @@ class PolyMaker:
         if self.state is not None and self.real:
             # The recovery path reads `tickers` to know whose position to look for; a book added
             # mid-run and absent from it is a position no relaunch would go looking for.
-            self.state.set_tickers(self.ticks | self._slate_pending)
+            _st, _tk = self.state, self.ticks | self._slate_pending
+            self._durable_write("slate", lambda: _st.set_tickers(_tk))
         if self.book_feed is not None:
             try:
                 self.book_feed.prime(slug, 1.0)     # 1.0 sentinel, the shim's own launch value
             except Exception as exc:                # defensive — the REST seam still serves
                 log.warning(f"hot_slate: WS prime for {slug} failed "
                             f"({safe_exc(exc)}) — the book is staged and will serve from REST")
-        # ⛔ NO `resubscribe()` HERE [2026-09-12 live]: the venue caps subscribe REQUESTS per
-        # connection (~10 observed), not just slugs, so one request per added slug spent the
-        # socket's whole budget by mid-evening and every later reseat add was REFUSED. The
+        # ⛔ NO `resubscribe()` HERE: the venue caps subscribe REQUESTS per connection (~10
+        # observed), not just slugs, so one request per added slug spends the socket's whole
+        # budget and every later reseat add is REFUSED. The
         # caller PRIMES every add first and resubscribes ONCE — one request per apply.
 
     def _promote_pending_books(self) -> None:
@@ -4937,11 +4649,11 @@ class PolyMaker:
                     # (the set clears only on reconnect): a framed book is a watched book.
                     rejected.discard(slug)
                 elif slug in rejected:
-                    # ⛔ REFUSED, never graduated [2026-09-11 live]: the venue rejected the
+                    # ⛔ REFUSED, never graduated: the venue rejected the
                     # book's subscription ('max subscriptions per connection reached' — the
                     # socket's subscribe budget is spent), so it will not frame.
-                    # Graduating it to REST made it stale past the re-read cap every cycle,
-                    # and the partial-freeze rail halted a healthy maker over it. Nothing was
+                    # Graduating it to REST makes it stale past the re-read cap every cycle,
+                    # and the partial-freeze rail halts a healthy maker over it. Nothing was
                     # quoted, so retiring it is the whole unwind: the drop path releases the
                     # registration once the venue read confirms flat. The next reseat may
                     # re-add it; it is refused again unless the socket has framed it by then.
@@ -4978,48 +4690,76 @@ class PolyMaker:
         so an add must be registered before the parser judges the file against it).
 
         Whole-file-or-nothing, and EVERY refusal is decided in the pre-flight, before the first
-        mutation. Change detection and announce-once key on `(st_mtime_ns, st_size)`, hot_settings'
-        rule verbatim.
+        mutation. Change detection and announce-once key on `sha256(bytes)` in two stages,
+        hot_settings' rule verbatim: an unchanged digest returns before the parse and stamps
+        nothing; a changed one is recorded as acted-on whatever the verdict.
         """
         # Unconditional: a staged admit graduates on its own clock, not on a file edit.
         self._promote_pending_books()
         path = self._slate_file()
-        try:
-            st = os.stat(path)
-        except OSError:
-            # ⛔ ABSENT, not refused. No file = no hot slate = the launch slate, forever; file
-            # REMOVAL is not a retire-all (that would be a book-set change nobody wrote down).
-            self._stamp_slate_ack("absent", "")
-            return
-        sig = (st.st_mtime_ns, st.st_size)
-        if sig == self._slate_sig:
-            return
-        self._slate_sig = sig
+        # ── STAGE 1: bytes → digest, and nothing else on the unchanged path ────────────────
         try:
             with open(path) as fh:
+                # The stat of the handle the bytes came FROM — the preflight's re-read compares
+                # against it, so it must name the revision that was hashed, not an earlier stat.
+                st = os.fstat(fh.fileno())
                 raw = fh.read()
-        except OSError as exc:
-            self._refuse_slate("", f"unreadable ({type(exc).__name__})", sig)
+        except FileNotFoundError:
+            # ⛔ ABSENT, not refused. No file = no hot slate = the launch slate, forever; file
+            # REMOVAL is not a retire-all (that would be a book-set change nobody wrote down).
+            # The acted digest is cleared for hot_settings' reason: a file archived away and
+            # restored byte-identically must be SEEN, not matched against a stranded digest.
+            self._slate_ident = None
+            self._slate_unreadable = None
+            self._stamp_slate_ack("absent", "")
             return
+        except OSError as exc:
+            # ⛔ PRESENT BUT UNREADABLE — refused, never absent, and the re-read above stays
+            # UNCONDITIONAL so a chmod/mkdir that is undone heals on the next cycle. What is
+            # remembered is only the EPISODE, so the tape carries ONE row per failure rather
+            # than one per 4 s cycle; a different exception type or errno is a new episode.
+            episode = (type(exc).__name__, exc.errno)
+            repeat = episode == self._slate_unreadable
+            self._slate_unreadable = episode
+            self._refuse_slate("", f"unreadable ({type(exc).__name__})", tape=not repeat)
+            return
+        self._slate_unreadable = None     # a readable observation ends the episode
         # Hashed off the bytes ALREADY READ — a second open could hash a different revision than
         # the one that was parsed.
         digest = _hashlib.sha256(raw.encode("utf-8", "surrogateescape")).hexdigest()
+        # ⛔ THE UNION (digest, st_mtime_ns), NOT THE DIGEST ALONE. The digest sees two same-size
+        # writes inside one ext4 mtime tick; the mtime sees the METADATA-RETRY protocol, which is
+        # `os.utime` on BYTE-IDENTICAL content (`poly_probe_supervisor.await_slate_ack`, guarded
+        # by a re-hash that asserts the bytes did not change). Under a digest-only gate that touch
+        # is invisible and a transient `/markets` failure strands the slate until a writer edits
+        # bytes nobody wants edited.
+        ident = (digest, st.st_mtime_ns)
+        if ident == self._slate_ident:
+            # ⛔ A RETRYABLE REASON NEVER OUTLIVES ITS WINDOW. It is a request to the reseater to
+            # touch the file; once this file's own apply deadline is past, a touch can only be
+            # refused as expired, so the standing ack must stop advertising the retry.
+            if (self._slate_ack.get("slate_retryable_reason")
+                    and time.time() >= self._slate_retry_until):
+                self._slate_ack.pop("slate_retryable_reason", None)
+            return                       # stamp nothing: the standing verdict is still the truth
+        # ── STAGE 2: acted-on either way, so a refused slate stays refused until a writer acts.
+        self._slate_ident = ident
         slate, why = parse_hot_slate(
             raw, run_id=self.run_id, min_size=MIN_SIZE,
             # ⛔ THE WS-GRACE PRODUCT RAIL ONLY APPLIES ON THE WS BOOK PATH, exactly as the
             # launcher's own refusal does — on the REST path there is no near-cap grace to
             # shorten, and a bound that refuses a lawful cadence there is a bound nobody armed.
-            requote_max_s=(WS_NEARCAP_GRACE_S / 3.0 if self.book_source == "ws"
+            requote_max_s=(ws_grace_max_requote_s() if self.book_source == "ws"
                            else float("inf")))
         if slate is None:
-            self._refuse_slate(digest, why or "refused", sig)
+            self._refuse_slate(digest, why or "refused")
             return
-        # ── THE EPOCH IS THE FILE'S ──────────────────────────
+        # ── THE EPOCH IS THE FILE'S ─────────────────────────────────────────────────────────
         file_epoch = int(slate["epoch"])
         if file_epoch < self.slate_epoch:
             self._refuse_slate(digest, f"epoch {file_epoch} is BEHIND the running "
                                f"{self.slate_epoch} — a generation never goes backwards, and an "
-                               f"older file replayed over a newer slate is a stale reseat", sig)
+                               f"older file replayed over a newer slate is a stale reseat")
             return
         if file_epoch == self.slate_epoch:
             if slate == self._slate_applied:
@@ -5027,23 +4767,23 @@ class PolyMaker:
                 # it (a `cp` gives the same bytes a new mtime), and bumping here would stamp the
                 # tapes with a generation whose book set never changed.
                 self._stamp_slate_ack("applied", digest)
-                self._slate_announced = sig
+                self._slate_announced = digest
                 log.info(f"hot_slate: file rewritten with no change at epoch {file_epoch} — "
                          f"no-op")
                 return
             self._refuse_slate(digest, f"epoch {file_epoch} is unchanged but the CONTENT is not "
                                f"— a new book set must carry a new epoch, or its rows are "
-                               f"indistinguishable from the previous generation's", sig)
+                               f"indistinguishable from the previous generation's")
             return
         apply_deadline = slate.get("apply_deadline_ts", float("inf"))
         if time.time() >= apply_deadline:
-            self._refuse_slate(digest, "apply_deadline_ts expired", sig)
+            self._refuse_slate(digest, "apply_deadline_ts expired")
             return
         books: dict[str, dict] = slate["books"]
-        # ⛔ A RE-LISTED book that is RETIRING and was NEVER QUOTED is an ADD, not a keep [MPR
-        # 2026-09-12]: the WS-reject refusal retires the seat but leaves it in `self.sizes` until
-        # the drop loop clears it (which needs a current venue read), so a reseat inside that
-        # window took the keep branch — un-retired, never primed, never staged, never quoted,
+        # ⛔ A RE-LISTED book that is RETIRING and was NEVER QUOTED is an ADD, not a keep: the
+        # WS-reject refusal retires the seat but leaves it in `self.sizes` until the drop loop
+        # clears it (which needs a current venue read), so as a keep a reseat inside that window
+        # would be un-retired, never primed, never staged, never quoted,
         # never dropped, its cap still inside `max_total_contracts`. A DEAD SEAT holding cap room.
         adds = [s for s in books
                 if s not in self.sizes
@@ -5052,7 +4792,7 @@ class PolyMaker:
         new_requote = slate["requote_s"]
         if (new_requote is not None and new_requote != self.requote_s
                 and self.requote_ab_armed):
-            # ⛔ requote_ab_armed [mm-review 2026-09-10]. The cadence A/B's reader keys its arm on
+            # ⛔ requote_ab_armed. The cadence A/B's reader keys its arm on
             # the RUN (the supervisor journal's `requote_s_arm`), so a mid-run change re-labels
             # the WHOLE day with the launch arm and pools two cadences into one arm — a silent
             # contamination of a registered trial. Refused whole until the reader is re-keyed on
@@ -5060,21 +4800,21 @@ class PolyMaker:
             self._refuse_slate(digest, f"requote_ab_armed: this run was launched inside the "
                                f"cadence A/B, so its cadence is the trial's ARM — changing it "
                                f"from {self.requote_s:g}s to {new_requote:g}s would re-label the "
-                               f"whole day with the launch arm", sig)
+                               f"whole day with the launch arm")
             return
         for slug in adds:
             owner = self._slate_norm.get(norm_slug(slug))
             if owner is not None and owner != slug:
                 self._refuse_slate(digest, f"{slug!r} collides with slate book {owner!r} under "
                                    f"normalization — the venue-inventory guard's membership test "
-                                   f"cannot tell them apart", sig, slug=slug)
+                                   f"cannot tell them apart", slug=slug)
                 return
             anchor = self._launch_reach.get(slug)
-            reach = books[slug]["size"] * (self._slate_cap_fills + 1)
+            reach = lawful_reach(books[slug]["size"], self._slate_cap_fills)
             if anchor is not None and reach > anchor:
                 self._refuse_slate(digest, f"{slug}: re-add at size {books[slug]['size']} reaches "
                                    f"{reach}, past the launch anchor {anchor} its external guard "
-                                   f"was sized for — removal-direction only", sig, slug=slug)
+                                   f"was sized for — removal-direction only", slug=slug)
                 return
         for slug, entry in books.items():
             if slug in adds:
@@ -5085,13 +4825,13 @@ class PolyMaker:
             if entry["size"] != self.sizes[slug]:
                 self._refuse_slate(digest, f"{slug}: slate size {entry['size']} disagrees with "
                                    f"the live seat {self.sizes[slug]} — a live book's size is "
-                                   f"hot_settings' lever, the slate carries it forward", sig,
+                                   f"hot_settings' lever, the slate carries it forward",
                                    slug=slug)
                 return
             if entry["mode"] != self.hot_quote.get(slug, "normal"):
                 self._refuse_slate(digest, f"{slug}: slate mode {entry['mode']!r} disagrees with "
                                    f"the live {self.hot_quote.get(slug, 'normal')!r} — a live "
-                                   f"book's quote mode is hot_settings' lever", sig, slug=slug)
+                                   f"book's quote mode is hot_settings' lever", slug=slug)
                 return
         # ⛔ VENUE ADOPTION ON ADD. A book we are about to quote may already be HELD — a prior
         # epoch's residue, or an out-of-process close that never booked. One forced read, and a
@@ -5103,15 +4843,15 @@ class PolyMaker:
             # ⛔ THE BOOL IS THE POINT.
             # `_refresh_venue_inventory` KEEPS the previous answer on a failure, so a missing row
             # after a failed read is CANNOT-VERIFY, not `[]` — seating a book on it is exactly the
-            # `reconcile.py` fiction. ⚠️ The bool ALONE: a read that just succeeded is current by
+            # cannot-verify-as-flat fiction. ⚠️ The bool ALONE: a read that just succeeded is current by
             # construction, and an `_venue_read_is_current()` conjunct here would be dead code
-            # dressed as a second rail [round-2 review].
+            # dressed as a second rail.
             if not await self._refresh_venue_inventory():
                 self._refuse_slate(
                     digest, f"venue_unverified: the position read for the added book(s) "
                     f"{sorted(adds)} did not succeed — an absent row is then CANNOT-VERIFY, "
                     f"never flat, and no book is seated on a guess",
-                    sig, slug=sorted(adds)[0])
+                    slug=sorted(adds)[0])
                 return
             record: dict = {}
             snapshot = None
@@ -5127,16 +4867,16 @@ class PolyMaker:
                 if held == _ZERO and slug not in self.venue_stale_rows:
                     continue
                 recorded = record.get(slug)
-                bound = books[slug]["size"] * (self._slate_cap_fills + 1)
+                bound = lawful_reach(books[slug]["size"], self._slate_cap_fills)
                 if (slug in self.venue_stale_rows or recorded is None
                         or Decimal(str(recorded)) != held or abs(held) > bound):
                     self._refuse_slate(
                         digest, f"{slug}: the venue holds {held} on a book this slate ADDS, and "
                         f"the lane's durable record says {recorded!r} (bound {bound}) — refusing "
                         f"the whole file rather than quoting a book whose position is a guess",
-                        sig, slug=slug)
+                        slug=slug)
                     return
-                # ⛔ AND IT NEEDS A COST BASIS [mm-review 2026-09-10]. Seated with `avg_entry`
+                # ⛔ AND IT NEEDS A COST BASIS. Seated with `avg_entry`
                 # unset, the FIRST reducing fill books its GROSS PROCEEDS as realized into the
                 # DURABLE loss cap (a large gain against a true small loss), and
                 # the mark tripwire prices the book against 0. The basis is REPLAYED through the
@@ -5147,7 +4887,8 @@ class PolyMaker:
                 basis = None
                 if snapshot is not None:
                     basis_run, basis_why = venue_close.carried_basis_run(
-                        snapshot, slug, held, fills_paths=fold_paths(self._fill_path))
+                        snapshot, slug, held, fills_paths=fold_paths(self._fill_path),
+                        lane=self.lane)
                     if basis_run:
                         try:
                             basis, basis_why = venue_close.replayed_basis(
@@ -5162,23 +4903,26 @@ class PolyMaker:
                         digest, f"{slug}: the venue and the record agree on {held}, but NO cost "
                         f"basis could be replayed for it ({basis_why}) — refusing the whole file "
                         f"rather than seating a position whose first reducing fill would book "
-                        f"gross proceeds into the durable cap", sig, slug=slug)
+                        f"gross proceeds into the durable cap", slug=slug)
                     return
                 adopt[slug] = (held, basis)
         # ── APPLY ──────────────────────────────────────────────────────────────────────────
         metas: dict[str, tuple[Decimal, Optional[Decimal]]] = {}
+        # The window any retryable refusal below is asking the reseater to retry INSIDE.
+        self._slate_retry_until = apply_deadline
         for slug in adds:
             self._extra_requests += 1
+            self._s0_count("other_requests", 1)
             try:
                 tick, min_qty = await self._read_book_meta(slug)
             except Exception as exc:
                 self._refuse_slate(digest, f"{slug}: market meta read failed "
-                                   f"({safe_exc(exc)})", sig, slug=slug,
+                                   f"({safe_exc(exc)})", slug=slug,
                                    retryable_reason=SLATE_RETRYABLE_METADATA)
                 return
             if tick is None or tick <= _ZERO:
                 self._refuse_slate(digest, f"{slug}: tick unreadable ({tick!r}) — a defaulted "
-                                   f"tick misprices silently", sig, slug=slug,
+                                   f"tick misprices silently", slug=slug,
                                    retryable_reason=SLATE_RETRYABLE_METADATA if tick is None else "")
                 return
             metas[slug] = (tick, min_qty)
@@ -5193,14 +4937,14 @@ class PolyMaker:
         except OSError:
             unchanged = False
         if not unchanged:
-            self._refuse_slate(digest, "slate changed during preflight", sig)
+            self._refuse_slate(digest, "slate changed during preflight")
             return
         if time.time() >= apply_deadline:
-            self._refuse_slate(digest, "apply_deadline_ts expired during preflight", sig)
+            self._refuse_slate(digest, "apply_deadline_ts expired during preflight")
             return
         was_epoch, self.slate_epoch = self.slate_epoch, file_epoch
         self._slate_applied = slate
-        self._slate_announced = sig
+        self._slate_announced = digest
         changed = False
         for slug in adds:
             if slug in adopt:
@@ -5222,8 +4966,8 @@ class PolyMaker:
             changed = True
         for slug, entry in books.items():
             if slug not in adds:
-                # ⛔ THE SLATE OWNS EVERY PER-BOOK FLAG ON A KEEP TOO
-                # 2026-09-10]. Applying them at ADD only made the slate the source of truth for
+                # ⛔ THE SLATE OWNS EVERY PER-BOOK FLAG ON A KEEP TOO. Applying them at ADD only
+                # would make the slate the source of truth for
                 # exactly one cycle of a book's life: a reseater that turned a clock guard ON for
                 # a live seat would be silently ignored, which is worse than either answer. Size
                 # and mode still refuse on a mismatch — those are hot_settings' levers.
@@ -5294,10 +5038,13 @@ class PolyMaker:
             self._tape_slate_change("epoch", "")
             log.info(f"hot_slate: epoch {was_epoch} → {file_epoch} with no book-set or cadence "
                      f"change (staged adds, if any, tape when they go live)")
-        # ⛔ RESET THE hot_settings SIGNATURE. That reader is mtime-gated, and a book added this
-        # cycle makes an UNCHANGED hot_settings file mean something different — its entries for
-        # the new slug were slate ADDITIONS (a whole-file refusal) and are now lawful.
-        self._hot_sig = None
+        # ⛔ RE-ARM hot_settings. That reader returns on an unchanged DIGEST, and a book added
+        # this cycle makes an UNCHANGED hot_settings file mean something different — its entries
+        # for the new slug were slate ADDITIONS (a whole-file refusal) and are now lawful. One
+        # shot: `run_cycle` calls this seam immediately before `maybe_apply_hot_settings`, which
+        # consumes the flag whatever the outcome. Deliberately NOT set on the byte-identical
+        # no-op branch or on any `_refuse_slate` path — neither changed `self.sizes`.
+        self._hot_rearm = True
 
         self._stamp_slate_ack("applied", digest)
         if stats is not None:
@@ -5380,7 +5127,8 @@ class PolyMaker:
                 except Exception as exc:            # defensive — a feed seam never stops a drop
                     log.warning(f"hot_slate DROP {slug}: feed forget failed ({safe_exc(exc)})")
         if self.state is not None and self.real:
-            self.state.set_tickers(self.ticks | self._slate_pending)
+            _st, _tk = self.state, self.ticks | self._slate_pending
+            self._durable_write("slate", lambda: _st.set_tickers(_tk))
 
     # ── one cycle ────────────────────────────────────────────────────────────────────────────
 
@@ -5412,6 +5160,7 @@ class PolyMaker:
                 params["cursor"] = cursor
             try:
                 self._extra_requests += 1
+                self._s0_count("other_requests", 1)
                 resp = await self.client._sdk.portfolio.positions(params)
             except Exception as exc:
                 log.warning(f"venue inventory read failed ({exc!r}) — keeping the previous "
@@ -5473,8 +5222,8 @@ class PolyMaker:
         # test noticing. Cycle 1 of a live run must tell the operator whether the rail exists.
         held = {s: str(q) for s, q in fresh.items() if q != _ZERO}
         # ⛔ WARNING, not INFO. This module has no handler of its own and inherits root's WARNING,
-        # so an INFO announce is dropped entirely in production and the rail stays as unobservable
-        # as the review said it was. This is a safety announcement.
+        # so an INFO announce is dropped entirely in production and the rail stays unobservable.
+        # This is a safety announcement.
         log.warning(f"venue inventory ({pages} page(s)): {held or 'flat'}")
         # ⛔ The reach anchor's RELEASE rests on a current venue read, so this is where the
         # evidence for it arrives: after a raise → flatten → lower, the breach threshold tightens
@@ -5483,7 +5232,7 @@ class PolyMaker:
         return True
 
     async def _periodic_venue_verify(self) -> None:
-        """Re-run the LAUNCH-TIME verify over the WHOLE slate, every `VERIFY_S` [P1b].
+        """Re-run the LAUNCH-TIME verify over the WHOLE slate, every `VERIFY_S`.
 
         The hourly-window maker started each window by asking the venue what it held and what was
         resting, and refusing to start on a disagreement. A day-long child never restarts, so the
@@ -5499,8 +5248,7 @@ class PolyMaker:
         slate-wide halt to quoting, and clearing on one would erase a real disagreement.
 
         ⛔ AND NO SINGLE READ STANDS A BOOK DOWN — `VERIFY_CONFIRM_READS` consecutive reads must
-        say the same thing, the second one on the NEXT CYCLE, not the next hour
-       . Same discipline as `_venue_breach`'s re-read before a
+        say the same thing, the second one on the NEXT CYCLE, not the next hour. Same discipline as `_venue_breach`'s re-read before a
         halt, and for the same measured reason: this endpoint serves divergent replicas (belief
         and the venue often disagree), and the ORDER listing lags a reprice by up to
         `LAG_HORIZON_S`. A one-read rail would hold a healthy book reduce-only for a whole hour
@@ -5523,13 +5271,15 @@ class PolyMaker:
         # exposes no page total, so this under-counts a multi-page account by one request per
         # extra page. Charged rather than skipped — the pacer must see the floor.
         self._extra_requests += 1
+        self._s0_count("other_requests", 1)
         # ⛔ `record=False`: that reader's refusal sink is drained into the TEARDOWN CERTIFICATION
-        # note, and a transient 03:00 read refusal is not a teardown finding [review CONCERN 4].
+        # note, and a transient 03:00 read refusal is not a teardown finding.
         positions = await _verify_positions(self.client, record=False)
         orders: Optional[list] = None
         if positions is not None:
             try:
                 self._extra_requests += 1
+                self._s0_count("other_requests", 1)
                 # ⛔ ACCOUNT-WIDE, filtered here — `_teardown_sweep`'s argument: this venue is
                 # documented to accept-and-silently-ignore a `slugs` filter, and a filter that
                 # returned [] would read as "nothing of ours is resting", which is the direction
@@ -5600,7 +5350,7 @@ class PolyMaker:
     @staticmethod
     def _derive_lane_scope(state_store: Optional[MakerStateStore]) -> bool:
         """Is a SIBLING run possible? — the same attribution the start-time gate makes
-       .
+        (`scripts/poly_live_mm.py` `_scoped`).
 
         True iff this run is on a non-default lane, or a LIVE sibling lane exists (unclean exit,
         maybe-live orders, or recorded inventory — `live_sibling_lanes`, never mere lane-key
@@ -5744,10 +5494,9 @@ class PolyMaker:
                                 f"is closed by hand)")
                 continue
             if self.lane_scoped and owned is None:
-                # ⛔ LANE-SCOPED: OFF-SLATE INVENTORY IS NOT THIS RUN'S TO JUDGE. The
-                # first real+ws probe halted during startup reconcile — before cycle 1 — because
-                # this guard is ACCOUNT-scoped and it measured a LIVE SIBLING's inventory against the
-                # probe's own lawful reach. Correct arithmetic, wrong subject.
+                # ⛔ LANE-SCOPED: OFF-SLATE INVENTORY IS NOT THIS RUN'S TO JUDGE. Account-scoped,
+                # this guard halts a probe at startup reconcile by measuring a LIVE SIBLING's
+                # position against the probe's own lawful reach. Correct arithmetic, wrong subject.
                 # Attribution is the same one the START gate makes, and OVERLAP is policed there,
                 # not here: the adopt/carry gates refuse a start whose slate collides with a
                 # sibling's position.
@@ -5910,11 +5659,11 @@ class PolyMaker:
           LIFETIME — the durable loss-to-date, the crash-restart ratchet: a loop of runs each
           losing under the session bound still halts once their sum passes it.
 
-        ⛔ BOTH AXES BIND ON **OVERALL** [AMENDMENT 30, operator-decided 2026-09-08]: price
+        ⛔ BOTH AXES BIND ON **OVERALL**: price
         realized (incl. booked settlements) PLUS the venue's REALIZED rebate read-back. Rewards
         stay excluded — venue-paid D+1 against the whole account, unattributable to a run or a
-        lane. Marks never enter. The 2026-09-04 trip fired at price −<n> with this run's
-        rebates unseen; the operator decides on the all-in number, so the rail enforces it.
+        lane. Marks never enter. A price-only trip ignores the run's rebates; the operator decides
+        on the all-in number, so the rail enforces it.
         """
         if self.loss_cap <= _ZERO:
             return None
@@ -5936,7 +5685,7 @@ class PolyMaker:
             # in-run losses tighten THIS run within one cycle. MAX of the live account read and
             # the own-lane snapshot — never WEAKER than the old own-lane check, because a
             # missing/unreadable/foreign-path file reads as Σ=0 rather than raising.
-            # OVERALL on this axis too [AMENDMENT 30] — the durable ratchet and the session
+            # OVERALL on this axis too — the durable ratchet and the session
             # bound must measure the same money, or a run halts on one definition and is
             # refused a restart on the other.
             _snap = self.state.snapshot()
@@ -5986,6 +5735,7 @@ class PolyMaker:
         stats.halt_reason = stats.halt_reason or self.halt_reason
         stats.requests += self._extra_requests
         self._extra_requests = 0
+        self._s0_fold(stats, clear=True)
         stats.wall_s = time.time() - started
         self._beat(stats)
         self._write_cycle(stats)
@@ -6023,6 +5773,34 @@ class PolyMaker:
             self.halt_reason = stats.halt_reason = "kill switch (pause.json)"
             stats.requests += self._extra_requests
             self._extra_requests = 0
+            self._s0_fold(stats, clear=True)
+            stats.wall_s = time.time() - started
+            self._beat(stats)
+            self._write_cycle(stats)
+            return stats
+
+        # ⛔ THE SUPERVISOR'S `operator_roll` PERMIT — AN INTENTIONAL EARLY END WITH AN AUTHORIZED
+        # SUCCESSOR. Second only to the kill switch, and for the same reason it is near the top:
+        # a roll decided after the book read has already spent the request and already decided a
+        # quote.
+        # ⛔ THE PERMIT, NEVER `operator_roll.json`. The raw file is the operator's REQUEST; the
+        # supervisor owns authorization (successor reach, maintenance band, quarantine, health)
+        # and writes the exact-run permit only once every gate passes. Honouring the request here
+        # would end this run before anyone proved a successor is lawful.
+        # ⛔ NO SPECIAL TEARDOWN AND NO SIGNAL: `should_stop` is the SAME seam the kill switch and
+        # the memory breach take, so the shim runs TODAY'S cancel-all → flatten → sweep unchanged
+        # (a WARM permit skips only the flatten), and feed quarantine still holds custody ahead.
+        # ⛔ NO QUOTE OR ORDER WORK ON THIS CYCLE — not even the pause block's cancels. Teardown
+        # cancels by name; placing anything here is work done after the end was decided.
+        if operator_roll_permitted(self.run_id, self.lane):
+            self.end_reason = OPERATOR_ROLL_END_REASON
+            self._skip_flatten = operator_roll_skips_flatten()
+            self.should_stop = True
+            self.halt_reason = stats.halt_reason = (
+                f"operator_roll (supervisor permit for run {self.run_id} lane {self.lane})")
+            stats.requests += self._extra_requests
+            self._extra_requests = 0
+            self._s0_fold(stats, clear=True)
             stats.wall_s = time.time() - started
             self._beat(stats)
             self._write_cycle(stats)
@@ -6050,8 +5828,15 @@ class PolyMaker:
             self._write_cycle(stats)
             return stats
 
+        # The durable record's RETRY seam: a stale episode on a
+        # book taking no fills would otherwise never be retried and never reach the halt bound.
+        # Free when the record is current.
+        if self._durable_stale_since is not None:
+            self._sync_durable_inventory("*")
+
         self._extra_requests = 0
-        # ⛔ THE SLATE BEFORE hot_settings [continuous maker P1]: `parse_hot_settings` is
+        self._s0.clear()
+        # ⛔ THE SLATE BEFORE hot_settings: `parse_hot_settings` is
         # whole-file-or-nothing against `self.sizes`, so a book added by THIS cycle's slate must
         # already be registered or every hot_settings entry naming it voids that file whole. After
         # the stats reset, so the add's market-meta and venue reads are counted and paced.
@@ -6089,7 +5874,7 @@ class PolyMaker:
         # safe direction (the book re-admits either way) and at most one requote of latency.
         # A no-op on every lane but `probe` (empty deadline map).
         self._expire_adverse_bans()
-        # ⛔ THE DROP RUNS HERE [continuous maker P1]: after the fill poll and the venue refresh
+        # ⛔ THE DROP RUNS HERE: after the fill poll and the venue refresh
         # (so "flat" is this cycle's belief against this cycle's venue read), and before the
         # quote decisions — a book dropped this cycle must not also be quoted this cycle.
         self._drop_retired_books()
@@ -6097,7 +5882,7 @@ class PolyMaker:
         # fill of a burst) would sit queued until teardown; the debounce still caps the post
         # rate, and the call is a no-op on every lane but `probe`.
         self._probe_notes.tick()
-        # ⛔ THE PERIODIC INDEPENDENT VERIFY [P1b] — REAL runs only (in shadow there is nothing to
+        # ⛔ THE PERIODIC INDEPENDENT VERIFY — REAL runs only (in shadow there is nothing to
         # hold and nothing rests). Placed AFTER `poll_fills` and the drop, so belief is this
         # cycle's and a dropped book is not judged, and BEFORE the quote decisions, so a book the
         # venue disagrees about goes reduce-only on the SAME cycle the disagreement was found.
@@ -6143,11 +5928,11 @@ class PolyMaker:
             # A halt raised during the fill polls ends the cycle here.
             return await self._halt_cycle(stats, started)
 
-        # ── WS whole-connection guard [brick 2, design §4] ──
+        # ── WS whole-connection guard [design §4] ──
         quote_slugs = sorted(self.ticks)
         # ⛔ THE 503 WALL IS A HOLD, NOT A HALT. Inside the maintenance
         # window a dark socket is the EXPECTED state, not a feed defect: the venue 503s every
-        # route for up to four hours and reopens with empty books. The escalation below would
+        # route for up to two hours and reopens with empty books. The escalation below would
         # burn the bounded fallback window on REST reads that cannot succeed and then HALT — and
         # a halt inside the window means a teardown whose sweep and verify 503 too, i.e. an
         # UNCERTIFIED run and a refused next launch. So the cycle IDLES instead: no placements,
@@ -6156,26 +5941,36 @@ class PolyMaker:
         # ⛔ NOT LATCHED — a connected socket inside the window drops straight through to the
         # normal guard, so recovery costs no extra cycle.
         _maint_now = self._maintenance_now()
-        if not _maint_now:
+        # THE EVIDENCE TERM: the venue's routes 503ing on consecutive fill
+        # polls, bounded at MAINT_503_HOLD_MAX_S from the first held cycle (then the normal guard).
+        _maint_503 = (self._venue_503_streak >= MAINT_503_WALL_POLLS
+                      and (self._maint_503_hold_since is None
+                           or time.time() - self._maint_503_hold_since < MAINT_503_HOLD_MAX_S))
+        if not (_maint_now or _maint_503):
             self._maint_hold_announced = False
         # ⛔ DARK-NOW IS EVIDENCE FROM THE LAST CYCLE, NEVER `_ws_down_since` (which stays set
         # across the recovery cycle): keying on the watermark would idle the whole window even
         # after the routes came back. A held cycle reads nothing, so it writes capped=outage=0
         # and the NEXT cycle tries the normal path — the alternation IS the paced retry.
-        if (_maint_now and self.book_source == "ws" and self.book_feed is not None
+        if ((_maint_now or _maint_503) and self.book_source == "ws" and self.book_feed is not None
                 and (not self.book_feed.connected or self._last_ws_capped > 0
                      or self._last_ws_outage > 0)):
+            if _maint_503 and self._maint_503_hold_since is None:
+                self._maint_503_hold_since = time.time()
             if not self._maint_hold_announced:
                 self._maint_hold_announced = True
-                log.warning("maintenance window: ws feed DARK — HOLDING this cycle (no "
-                            "placements, no cancels, no halt). The venue cancels every open "
-                            "order itself if it is using the window; re-reading next cycle.")
+                _cause = ("clock" if _maint_now
+                          else f"503_wall streak={self._venue_503_streak}")
+                log.warning(f"maintenance window: ws feed DARK — HOLDING this cycle (no "
+                            f"placements, no cancels, no halt) cause={_cause}. The venue cancels "
+                            f"every open order itself if it is using the window; re-reading "
+                            f"next cycle.")
             quote_slugs = []
         elif self.book_source == "ws" and self.book_feed is not None:
             connected = self.book_feed.connected
             if not connected:
                 # The outage watermark for `_cache_frozen`: a graced cycle may serve the ws
-                # cache again only once a frame POST-DATES this stamp [round-2 BLOCKING].
+                # cache again only once a frame POST-DATES this stamp.
                 self._ws_last_down_ts = time.time()
             # DECAY, not reset: a flapping socket (alternating cycles) zeroed an integer streak
             # forever and disabled the guard entirely. Decay by 0.5 per healthy cycle lets
@@ -6192,14 +5987,13 @@ class PolyMaker:
             clean_last = self._last_ws_capped == 0 and self._last_ws_outage == 0
             dark_now = (not connected
                         or (self._ws_down_since is not None and not clean_last))
-            # TWO AXES, ORed [scale-hardening 2026-08-20]: contracts, and the notional axis
+            # TWO AXES, ORed: contracts, and the notional axis
             # that reads the same position in dollars where the inventory actually sits. The
             # OR can only tighten (see `ws_near_cap_notional`); which axis fired is named in
             # the halt reason because the operator's next question is always "near WHAT cap".
             self._announce_near_cap_trip()
             _near_ct = ws_near_cap(self.gross_exposure, self.max_total_contracts)
-            # NET marks price what we HOLD; GROSS marks set the bar [, MPR
-            # BLOCKING]: netting the threshold too would let our own quote raise the bar.
+            # NET marks price what we HOLD; GROSS marks set the bar: netting the threshold too would let our own quote raise the bar.
             _near_nt = ws_near_cap_notional(self.inventory, self.caps, self._marks(),
                                             self.max_total_contracts,
                                             cap_marks=self._marks(net=False))
@@ -6216,25 +6010,41 @@ class PolyMaker:
                 # the same halt as before.
                 _down_for = (0.0 if self._ws_down_since is None
                              else time.time() - self._ws_down_since)
-                if not self._ws_grace_episode_counted:
-                    self._ws_nearcap_grace_episodes += 1
-                    self._ws_grace_episode_counted = True
-                _budget_ok = self._ws_nearcap_grace_episodes <= WS_NEARCAP_GRACE_EPISODES
-                # ⛔ NO MAINTENANCE TERM HERE, AND THAT IS DELIBERATE
-                # 2026-09-10]: the in-window HOLD above is a strict superset of `dark_now`, so
+                # FAIL TO HALT: an episode with no kind stamped is unreachable, and if it
+                # happens it is treated as a socket close — i.e. the budget APPLIES.
+                _kind = self._ws_episode_kind or "socket_close"
+                _recent = self._ws_recent_bounces()
+                # ⛔ THE IN-FLIGHT EPISODE IS NEVER IN ITS OWN HISTORY (it has not recovered), so
+                # there is no double count. A partial freeze is exempt: the budget is keyed on
+                # socket closes because that is the only mode whose repetition it can read.
+                _budget_ok = (_kind != "socket_close"
+                              or len(_recent) < WS_BOUNCE_BUDGET)
+                # ⛔ NO MAINTENANCE TERM HERE, AND THAT IS DELIBERATE: the in-window HOLD above is a strict superset of `dark_now`, so
                 # this branch is UNREACHABLE with the window open. A `_maint_now` disjunct here
                 # would be a dead-armed rail on the near-cap halt.
                 if _down_for <= WS_NEARCAP_GRACE_S and _budget_ok:
                     self._ws_nearcap_grace = True
+                    # THE ONLY WRITER of the graced flag: an episode accrues to the bounce
+                    # history only if it actually spent a grace here.
+                    self._ws_episode_graced = True
                     self._ws_disconnect_streak = max(self._ws_disconnect_streak, 2.0)
                     log.warning(
-                        f"ws dark NEAR CAP (gross {self.gross_exposure} / "
-                        f"{self.max_total_contracts}) — grace: forced-REST fallback for "
-                        f"≤{WS_NEARCAP_GRACE_S:.0f}s (dark {_down_for:.0f}s so far; episode "
-                        f"{self._ws_nearcap_grace_episodes}/{WS_NEARCAP_GRACE_EPISODES}), "
-                        f"then halt")
+                        f"WS-GRACE run={self.run_id}  ws dark NEAR CAP kind={_kind} "
+                        f"bounce={len(_recent)}/{WS_BOUNCE_BUDGET} "
+                        f"window={WS_BOUNCE_WINDOW_S / 3600.0:g}h "
+                        f"grace<={WS_NEARCAP_GRACE_S:.0f}s (dark {_down_for:.0f}s; gross "
+                        f"{self.gross_exposure} / {self.max_total_contracts}) — forced-REST "
+                        f"fallback, then halt")
                 else:
                     self.should_stop = True
+                    # ⛔ STAMP THE KIND BEFORE THE HALT so the cycle row the operator reads
+                    # names the mode. A budget halt fires on the FIRST dark cycle, before the
+                    # episode-open site runs, so without this the one row that matters is blank.
+                    if self._ws_down_since is None:
+                        self._ws_episode_kind = _kind
+                    # The durable label the supervisor's WS-halt relaunch allowlists by equality.
+                    self.end_reason = (WS_GRACE_END_REASONS.get(_kind) if _budget_ok
+                                       else WS_BOUNCE_END_REASON)
                     self.halt_reason = stats.halt_reason = (
                         f"ws feed UNVERIFIED near cap (connected={connected}, last cycle "
                         f"capped={self._last_ws_capped}/outage={self._last_ws_outage}; gross "
@@ -6242,12 +6052,26 @@ class PolyMaker:
                         f"{'contracts' if _near_ct else ''}"
                         f"{'+' if _near_ct and _near_nt else ''}"
                         f"{'notional' if _near_nt else ''}) — "
-                        + (f"dark {_down_for:.0f}s, past the {WS_NEARCAP_GRACE_S:.0f}s "
-                           f"near-cap grace — halt" if _budget_ok else
-                           f"grace episode budget spent "
-                           f"({self._ws_nearcap_grace_episodes} episodes > "
-                           f"{WS_NEARCAP_GRACE_EPISODES}/run — flapping socket) — halt"))
-                    log.error(self.halt_reason)
+                        # ⛔ THREE REASONS, ONE PER CAUSE. "flapping socket" is a DENSITY claim
+                        # and appears on the budget reason ONLY — hard-coding it on every budget
+                        # halt was factually wrong on the two runs it killed (research §3).
+                        + (f"ws_{_kind}_grace_expired — dark {_down_for:.0f}s, past the "
+                           f"{WS_NEARCAP_GRACE_S:.0f}s near-cap grace" if _budget_ok else
+                           f"ws_socket_bounce_budget_exhausted "
+                           f"window={WS_BOUNCE_WINDOW_S / 3600.0:g}h "
+                           f"count={len(_recent)}/{WS_BOUNCE_BUDGET} — flapping socket"))
+                    log.error(f"WS-GRACE run={self.run_id}  remedy: none — this process stops "
+                              f"QUOTING and holds custody of its positions; check the feed unit")
+                    log.error(f"WS-GRACE run={self.run_id}  {self.halt_reason}")
+                    # ⛔ QUARANTINE, NOT A TERMINAL EXIT (ws_quarantine_2026-09-20 §4.3). The
+                    # entry predicate is UNCHANGED — dark, near cap, grace or budget expired —
+                    # and `_halt_cycle`'s cancel pass is still the correct first action. What
+                    # changes is that it does not end the run: teardown's own prerequisites
+                    # are exactly the connectivity that just failed, so exiting here converts
+                    # actively-managed exposure into UNCERTIFIED exposure with no process
+                    # reconciling it (a 63 s freeze left eleven unresolved-exposure rows).
+                    self._enter_quarantine(
+                        _kind, {s: f"dark {_down_for:.0f}s" for s in sorted(self.ticks)})
                     return await self._halt_cycle(stats, started)
             # ⛔ RECOVERY MUST STAY REACHABLE PAST THE PROBATION BUDGET. True recovery is gated on
             # `not _last_cycle_reduced`, and the ONLY producer of a full-slate cycle inside an
@@ -6266,7 +6090,7 @@ class PolyMaker:
                     and (not self._last_cycle_reduced or slate_evidence):
                 # TRUE RECOVERY: a clean FULL-SLATE cycle — every book read fresh from WS with
                 # zero capped and zero forced-REST reads. Reduced-set evidence never clears the
-                # window (see probation below) [re-review B1].
+                # window (see probation below).
                 # ⛔ SAY ONLY WHAT IS KNOWN. "Full slate confirmed" is a VENUE claim this cycle
                 # never made: every book was SERVED from the ws cache with zero capped and zero
                 # forced-REST reads, and on the quiet arm that means "the socket had frames" —
@@ -6281,10 +6105,23 @@ class PolyMaker:
                        else "socket alive and every book in the full slate served from the ws "
                             "cache (0 capped, 0 forced-REST)")
                     + "; NOT a per-book venue re-confirmation")
+                # ⛔ THE BOUNCE HISTORY IS APPENDED HERE AND NOWHERE ELSE — at TRUE RECOVERY.
+                # Appending at episode START would count the halting episode against itself and
+                # would count episodes that never came back, which is not what "flap" means.
+                if (self._ws_episode_kind == "socket_close"
+                        and self._ws_episode_graced
+                        and self._ws_episode_start_mono is not None):
+                    self._ws_bounce_starts.append(self._ws_episode_start_mono)
+                    self._ws_recent_bounces()
+                self._ws_episode_kind = None
+                self._ws_episode_start_mono = None
+                self._ws_episode_graced = False
                 self._ws_down_since = None
                 self._ws_cancel_done = False
                 self._ws_probation_relapses = 0   # the episode ended; the churn budget resets
-                self._ws_grace_episode_counted = False   # next episode counts against the budget
+                self._fb_serviced.clear()         # rotation stamps are per episode
+            # Set only by a reduced cycle below; None = forced-REST reads are not slot-gated.
+            self._fb_rest_ok = None
             probation = (connected and self._ws_down_since is not None and clean_last
                          and self._last_cycle_reduced
                          # ⛔ THE CHURN BOUND. Past the relapse budget the full-slate try has
@@ -6312,14 +6149,20 @@ class PolyMaker:
                 now = time.time()
                 if self._ws_down_since is None:
                     self._ws_down_since = now
+                    self._ws_episode_kind = "socket_close"
+                    self._ws_episode_start_mono = time.monotonic()
                     self.ws_feed_deaths += 1
                     log.error(f"WS book feed DARK — bounded fallback for "
                               f"≤{WS_FALLBACK_WINDOW_S:.0f}s on a reduced set, then halt")
                 # ⛔ AND THE FALLBACK WINDOW DOES NOT EXPIRE INTO A HALT INSIDE THE MAINTENANCE
                 # WINDOW, for the same reason: "fallback is never steady
                 # state" is a claim about a healthy venue.
-                elif now - self._ws_down_since > WS_FALLBACK_WINDOW_S and not _maint_now:
+                # The 503 wall exempts it too: a connected partial freeze
+                # alternates held / non-held cycles, and the non-held one must not halt in the wall.
+                elif (now - self._ws_down_since > WS_FALLBACK_WINDOW_S
+                      and not (_maint_now or _maint_503)):
                     self.should_stop = True
+                    self.end_reason = WS_FALLBACK_END_REASON
                     self.halt_reason = stats.halt_reason = (
                         f"ws feed degraded >{WS_FALLBACK_WINDOW_S:.0f}s — fallback window "
                         f"expired, halting (fallback is never steady state)")
@@ -6327,13 +6170,13 @@ class PolyMaker:
                     return await self._halt_cycle(stats, started)
                 elif self._last_cycle_reduced is False and self._ws_cancel_done:
                     # PROBATION RELAPSE: the full-slate try failed — orders it placed on
-                    # still-dark books get cancelled again. ⚠️ HONEST COST [round-4 review]: a
+                    # still-dark books get cancelled again. ⚠️ HONEST COST: a
                     # persistent partial freeze therefore alternates probation-place / relapse-
                     # cancel every 2 cycles until the window expires (~120s) — dropped books'
                     # queue position resets each pair, and probation's REST reads are NOT C-a
                     # bounded (one read per dark book). Bounded by the window, safe-direction
-                    # (no blind quoting), but it is churn, not free. ⛔ AND NOW BOUNDED BY A
-                    # COUNT TOO [scale-hardening 2026-08-20]: this is the relapse the probation
+                    # (no blind quoting), but it is churn, not free. ⛔ AND BOUNDED BY A
+                    # COUNT TOO: this is the relapse the probation
                     # budget spends — at `WS_PROBATION_MAX_RELAPSES` the predicate above stops
                     # re-trying the full slate and the alternation stops.
                     self._ws_cancel_done = False
@@ -6347,41 +6190,66 @@ class PolyMaker:
                             f"place/cancel churn on the dropped books stops here.")
                 # Reduced set limits ONLY this iteration — never self.ticks/self.inventory
                 # (the reconciler + teardown flatten iterate those; pruning blinds teardown).
+                _now = time.time()
+                held = [s for s, q in self.inventory.items() if q != 0 and s in self.ticks]
+                ws_ok = {s for s in held if self._ws_fallback_servable(s, _now)}
                 quote_slugs = ws_fallback_slugs(self.inventory, self.ticks,
-                                                sizes=self.sizes, marks=self._marks())
+                                                sizes=self.sizes, marks=self._marks(),
+                                                serviced=self._fb_serviced, ws_ok=ws_ok)
                 self._last_cycle_reduced = True
-                if len(quote_slugs) > WS_FALLBACK_MAX_BOOKS:
-                    # ⛔ THE SET IS OVER ITS REST BUDGET AND SAYS SO [scale-hardening
-                    # 2026-08-20]. `ws_fallback_slugs` never drops a held book (an unquoted
-                    # held book cannot work down), so `held > cap` produces a REST burst
-                    # bigger than the ~8–12 the pace is sized for — a real cost that used to
-                    # be visible only as a stretched cycle. The books are ordered
-                    # most-exposed-first so a cycle cut short still covers the exposure that
-                    # matters; this line is the operator's notice that the cycle will be slow.
-                    log.error(
-                        f"WS fallback set is OVER BUDGET: {len(quote_slugs)} book(s) vs the "
-                        f"REST-safe {WS_FALLBACK_MAX_BOOKS} — every one of them is HELD and a "
-                        f"held book is never dropped, so this cycle's REST reads exceed the "
-                        f"pace budget and the cycle will stretch. Ordered most-exposed-first.")
+                reduced = set(quote_slugs)
+                # A ws-served held book is serviced when chosen; a REST-needing one only on a
+                # SUCCESSFUL forced read (`_read_book_md`), so a failing read keeps aging.
+                for s in reduced & ws_ok:
+                    self._fb_serviced[s] = _now
+                # The ONLY books the forced-REST branch of `_read_book_md` may read this cycle —
+                # the cap is enforced at the read seam, so a ws book that goes dark mid-cycle is
+                # skipped rather than read past the budget.
+                self._fb_rest_ok = reduced - ws_ok
+                omitted = sorted(s for s in held if s not in reduced)
+                tried: set[tuple[str, str]] = set()
                 # ⛔ CANCEL the dropped books' resting orders ONCE PER EPISODE-SEGMENT (the flag
-                # resets on true recovery or a probation relapse).
+                # resets on true recovery or a probation relapse). HELD books are exempt: past
+                # the cap they rotate, and the per-cycle staleness pass below owns them.
                 # ⛔ …BUT NOT INSIDE THE MAINTENANCE WINDOW: we never cancel
                 # our own orders in there (the venue does it if it uses the window), and the
                 # cancel would ride the 503ing routes anyway.
-                if not self._ws_cancel_done and not _maint_now:
+                # The 503 wall too: the cancel would ride 503ing routes.
+                if not self._ws_cancel_done and not (_maint_now or _maint_503):
                     self._ws_cancel_done = True
-                    reduced = set(quote_slugs)
+                    if omitted:
+                        log.warning(f"WS fallback OMITTED {len(omitted)} held book(s) this "
+                                    f"segment (REST cap {WS_FALLBACK_MAX_BOOKS}, rotating): "
+                                    f"{', '.join(omitted)}")
                     for r_slug, r_side in list(self.resting):
-                        if r_slug not in reduced:
+                        if r_slug not in reduced and self.inventory.get(r_slug, 0) == 0:
+                            tried.add((r_slug, r_side))
                             await self._cancel(r_slug, r_side)
                             stats.actions[CANCEL] = stats.actions.get(CANCEL, 0) + 1
+                # ⛔ AN OMITTED BOOK GOES DARK ONCE ITS LAST SERVICE IS STALE: rotation must not leave an order live against a book
+                # nobody has read for `WS_FALLBACK_OMITTED_STALE_S` (never serviced this episode
+                # → aged from the episode start). Every cycle; a refused cancel stays in
+                # `resting` (STILL RESTING), is not re-sent this cycle, and retries next cycle.
+                if not (_maint_now or _maint_503):
+                    for r_slug, r_side in list(self.resting):
+                        _last = self._fb_serviced.get(r_slug, self._ws_down_since)
+                        if (r_slug not in reduced and (r_slug, r_side) not in tried
+                                and _now - _last > WS_FALLBACK_OMITTED_STALE_S):
+                            await self._cancel(r_slug, r_side)
+                            stats.actions[CANCEL] = stats.actions.get(CANCEL, 0) + 1
+                omitted_live = sum(1 for s in omitted
+                                   if (s, "bid") in self.resting or (s, "ask") in self.resting)
                 log.warning(f"WS down {time.time() - self._ws_down_since:.0f}s — quoting "
-                            f"reduced set ({len(quote_slugs)} of {len(self.ticks)}) over REST")
+                            f"reduced set ({len(quote_slugs)} of {len(self.ticks)}) over REST "
+                            f"fallback={len(reduced.intersection(held))}/{len(held)} "
+                            f"omitted_live={omitted_live}")
 
         if self.book_source == "ws" and self.book_feed is not None:
             # Choose this cycle's re-verify drain OLDEST-FIRST, before any book is read — the
-            # per-cycle bound is only a bound if the queue drains by age [r2 CONCERN-5].
+            # per-cycle bound is only a bound if the queue drains by age.
             self._plan_reverifies(time.time(), quote_slugs)
+            if self._bs is not None:
+                self._bs_plan(time.time(), quote_slugs)
         await self._pace(stats.requests + self._extra_requests, started)
         for slug in quote_slugs:
             if self.should_stop:
@@ -6401,6 +6269,7 @@ class PolyMaker:
             # 35 req/s burst — see `_pace`.
             await self._pace(stats.requests + self._extra_requests, started)
         stats.requests += self._extra_requests
+        self._s0_fold(stats, clear=False)     # mirrors the fold above: no reset here either
 
         # PARTIAL-FREEZE ESCALATION [design §4 C-a]: a cycle that hit the C-a cap AND still had
         # stale books left ran partially blind — over consecutive cycles that is a partial feed
@@ -6409,6 +6278,13 @@ class PolyMaker:
         if (self.book_source == "ws" and self.book_feed is not None
                 and stats.ws_capped > 0 and self._ws_down_since is None):
             self._ws_down_since = time.time()
+            # ⛔ KIND IS READ FROM THE SOCKET AT THIS INSTANT, not assumed. A cycle that capped
+            # AND lost the socket is a socket close and must consume the flap budget; a cycle
+            # that capped with the socket UP is the partial freeze this rail actually catches,
+            # and it is budget-exempt. Mislabelling either way mis-bounds the wrong mode.
+            self._ws_episode_kind = ("partial_freeze" if self.book_feed.connected
+                                     else "socket_close")
+            self._ws_episode_start_mono = time.monotonic()
             self.ws_feed_deaths += 1
             log.error(f"WS PARTIAL FREEZE: {stats.ws_capped} book(s) still stale past the "
                       f"re-read cap this cycle — escalating to bounded fallback "
@@ -6437,12 +6313,12 @@ class PolyMaker:
         # split is narrowness: a per-cycle rebuild of a money-path map that only changes on an
         # operator edit would make any future out-of-band cap an invisible one-cycle revert.
         self._release_anchors()
-        # THE EMPTY-BOOK SEED's durable mirror [P1b]. It has to survive the process: the venue
+        # THE EMPTY-BOOK SEED's durable mirror. It has to survive the process: the venue
         # documents that a book reopens EMPTY after maintenance, and a maker restarted inside the
         # window has no in-memory touch to seed from. ⛔ REAL runs only — a shadow run seeds no
         # prices and must not write the live lane's record.
-        # ⛔ WRITE ON CHANGE, NOT PER CYCLE [mm-review 2026-09-10]: `set_last_touch` rewrites the
-        # SHARED multi-lane state file under a lock, and an unconditional write spent that on
+        # ⛔ WRITE ON CHANGE, NOT PER CYCLE: `set_last_touch` rewrites the
+        # SHARED multi-lane state file under a lock, and an unconditional write spends that on
         # every quoted cycle of every book. A row is due when its PRICES moved, or when the one on
         # disk has aged a quarter of the seed's own bound — so a long-stable touch stays fresh
         # enough to be usable without a write per requote. ⚠️ Derived from
@@ -6455,7 +6331,8 @@ class PolyMaker:
                 if _w is None or _w[:2] != _t[:2] or _t[2] - _w[2] > _refresh_after:
                     _due[_s] = _t
             if _due:
-                self.state.set_last_touch(_due)
+                _st = self.state
+                self._durable_write("last_touch", lambda: _st.set_last_touch(_due))
                 self._durable_last_touch_written.update(_due)
         self._beat(stats)
         self._write_cycle(stats)
@@ -6463,9 +6340,9 @@ class PolyMaker:
 
     async def _read_book_md(self, slug: str,
                             stats: "CycleStats") -> tuple[Optional[dict], float, Optional[str]]:
-        """(marketData, read_ms, error_reason) — the ONE book-read seam [WS-maker book feed].
+        """(marketData, read_ms, error_reason) — the ONE book-read seam.
 
-        `rest` (default): today's cache-busted `_fetch_book` — behaviour-identical, no change.
+        `rest` (default): the cache-busted `_fetch_book`.
         `ws`: read the injected feed's `get_book_md` and serve it under the OR-RULE — young
         CONTENT (transactTime age ≤ `ws_stale_s`) **or** a provably LIVE SOCKET (any frame
         within `ws_conn_live_s`) — with a periodic fresh-REST re-verify (`ws_reverify_s`) as
@@ -6500,22 +6377,14 @@ class PolyMaker:
             # observations during an active grace releases on a frame that pre-dates the second
             # gap. Bounded by the grace, the episode budget and the cycle gap; closing it exactly
             # needs the feed's frames-LOST semantics.
-            _now_ts = time.time()
-            _lfa = getattr(self.book_feed, "last_frame_age", None)
-            try:
-                # Same guard as `_ws_socket_live`: a feed stand-in / partially-built cache
-                # must not throw — an escape here leaves run_cycle mid-read beside live
-                # inventory. Unknown age → frozen, the conservative side. [r3 review NIT 4]
-                _age = _lfa(_now_ts) if _lfa is not None else None
-            except Exception:
-                _age = None
-            _cache_frozen = (self._ws_nearcap_grace
-                             and not (_age is not None
-                                      and _now_ts - _age > self._ws_last_down_ts))
-            if self.book_source == "ws" and self.book_feed is not None and not _cache_frozen:
+            if (self.book_source == "ws" and self.book_feed is not None
+                    and not self._ws_cache_frozen(time.time())):
                 # The SAME OR-rule as the healthy branch: an episode entered on quiet books must
                 # be able to END on quiet books, or the window runs to expiry and halts.
                 served = await self._ws_try_serve(slug, stats, degraded=True)
+                if served is _BS_DARK:
+                    self.last_book_src[slug] = "bs_deferred"
+                    return None, (time.time() - read_start) * 1000.0, "bs_deferred_reverify"
                 if served is not None:
                     md, src, content_fresh = served
                     self.last_book_src[slug] = src
@@ -6524,20 +6393,42 @@ class PolyMaker:
                     return md, (time.time() - read_start) * 1000.0, None
             # Still dark → forced REST. The C-a cap does NOT apply (the bound is the REDUCED quote
             # set, and skipping held books during an outage is the harmful direction).
+            # ⛔ THE FORCED-REST CAP: on a reduced cycle only the books
+            # chosen for REST service may be read; anything else is skipped, no request.
+            if self._fb_rest_ok is not None and slug not in self._fb_rest_ok:
+                self.last_book_src[slug] = "ws_capped"
+                stats.ws_capped += 1
+                return None, (time.time() - read_start) * 1000.0, "ws_stale_capped"
+            # SMOOTHER: a PRIORITY send, but never past the ceiling. No slot → dark, counted in
+            # `ws_capped` so the cycle stays unclean for recovery exactly as a budget skip does.
+            if self._bs is not None and not self._bs_take(slug, "outage", stats.s0,
+                                                          ordinary=False):
+                self.last_book_src[slug] = "bs_deferred"
+                stats.ws_capped += 1
+                return None, (time.time() - read_start) * 1000.0, "bs_deferred_outage"
             # "ws_outage", NOT "rest_fallback": a shared label hid outages from the tape.
             self.last_book_src[slug] = "ws_outage"
             stats.ws_outage += 1
             stats.requests += 1
+            stats.s0["other_requests"] = stats.s0.get("other_requests", 0) + 1   # S0
             try:
                 book = await self.client._fetch_book(slug, fresh=True)
             except Exception as exc:
+                if isinstance(exc, _PRESEND_REFUSALS):                     # S0b, tape only
+                    stats.s0["book_read_presend_refused"] = \
+                        stats.s0.get("book_read_presend_refused", 0) + 1
                 log.warning(f"book read failed for {slug}: {exc!r}")
                 return None, (time.time() - read_start) * 1000.0, "book_read_failed"
             self._last_verified_ts[slug] = time.time()   # a REST read IS a venue confirmation
+            if self._fb_rest_ok is not None:
+                self._fb_serviced[slug] = time.time()      # rotation stamp: serviced for real
             md = book.get("marketData") if isinstance(book, dict) else None
             return md, (time.time() - read_start) * 1000.0, None
         if self.book_source == "ws" and self.book_feed is not None:
             served = await self._ws_try_serve(slug, stats, degraded=False)
+            if served is _BS_DARK:
+                self.last_book_src[slug] = "bs_deferred"
+                return None, (time.time() - read_start) * 1000.0, "bs_deferred_reverify"
             if served is not None:
                 md, src, content_fresh = served
                 self.last_book_src[slug] = src
@@ -6546,26 +6437,37 @@ class PolyMaker:
                     # for serves, and this is NOT a ws read.
                     return md, (time.time() - read_start) * 1000.0, None
                 self._count_ws_serve(content_fresh)
-                if slug == self.ws_audit_slug:
+                if slug == self.ws_audit_slug and (
+                        self._bs is None or self._bs_take(slug, "audit", stats.s0, ordinary=True)):
                     await self._ws_audit(slug, md, stats)
                 return md, (time.time() - read_start) * 1000.0, None
             # WS book absent/stale/unverifiable → fresh-REST backstop — but CAP the re-reads per
             # cycle [C-a]: past the cap a partial feed freeze would re-read the whole slate. Over
             # the cap, SKIP this book (no quote on an unverified book).
-            if stats.ws_stale_rereads >= WS_STALE_REREAD_MAX:
+            # ⛔ C-a counts DEMAND: a smoother-deferred stale book still counts, so `ws_capped` and
+            # the partial-freeze escalation fire on exactly the books they fire on OFF.
+            if stats.ws_stale_rereads + stats.s0.get("bs_deferred_stale", 0) \
+                    >= WS_STALE_REREAD_MAX:
                 log.warning(f"WS book stale/absent for {slug} and re-read cap "
                             f"{WS_STALE_REREAD_MAX} hit this cycle — skipping (partial feed "
                             f"freeze? the cycle tape's ws_stale_rereads is the signal)")
                 self.last_book_src[slug] = "ws_capped"
                 stats.ws_capped += 1
                 return None, (time.time() - read_start) * 1000.0, "ws_stale_capped"
+            if self._bs is not None and not self._bs_take(slug, "stale", stats.s0, ordinary=True):
+                self.last_book_src[slug] = "bs_deferred"
+                return None, (time.time() - read_start) * 1000.0, "bs_deferred_stale"
             stats.ws_stale_rereads += 1
             book_src = "rest_fallback"
         self.last_book_src[slug] = book_src
         stats.requests += 1
+        stats.s0["other_requests"] = stats.s0.get("other_requests", 0) + 1   # S0
         try:
             book = await self.client._fetch_book(slug, fresh=True)
         except Exception as exc:
+            if isinstance(exc, _PRESEND_REFUSALS):                     # S0b, tape only
+                stats.s0["book_read_presend_refused"] = \
+                    stats.s0.get("book_read_presend_refused", 0) + 1
             log.warning(f"book read failed for {slug}: {exc!r}")
             return None, (time.time() - read_start) * 1000.0, "book_read_failed"
         self._last_verified_ts[slug] = time.time()   # a REST read IS a venue confirmation
@@ -6573,7 +6475,7 @@ class PolyMaker:
         return md, (time.time() - read_start) * 1000.0, None
 
     def _count_ws_serve(self, content_fresh: bool) -> None:
-        """Book a ws serve to the arm that produced it [r2 CONCERN-2].
+        """Book a ws serve to the arm that produced it.
 
         ⛔ The N1 marker's `ws_fraction` is the ONE number standing between a shadow and a
         real-money ws flip, and its claim is "the WS path carried the run". A QUIET serve does
@@ -6587,7 +6489,7 @@ class PolyMaker:
 
     def _ws_socket_live(self, now: float) -> bool:
         """Is the venue PUBLISHER provably still delivering on this socket? — the second arm
-        of the OR-rule [receipt freshness 2026-08-13].
+        of the OR-rule (receipt freshness).
 
         ⛔ WHAT THIS DOES **NOT** PROVE: that any particular book's stream is still being served.
         Poly has no per-book sequence number, so a book we were silently unsubscribed from looks
@@ -6707,7 +6609,7 @@ class PolyMaker:
         return ts is not None and (now - ts) > self.ws_reverify_s
 
     def _plan_reverifies(self, now: float, slugs: Optional[list[str]] = None) -> None:
-        """Choose which books this cycle may re-verify — OLDEST CLOCK FIRST [r2 CONCERN-5].
+        """Choose which books this cycle may re-verify — OLDEST CLOCK FIRST.
 
         ⛔ NOT iteration order. `WS_REVERIFY_MAX_PER_CYCLE` creates a queue by construction (a
         whole slate seeds its clocks in one cycle and comes due in one cycle), and a queue
@@ -6748,10 +6650,120 @@ class PolyMaker:
                     f"arrival rate, so the per-book hard bound is NOT being honoured. Shrink "
                     f"the slate or shorten --ws-reverify-s.")
 
+    def _bs_past_bound(self, slug: str, now: float) -> bool:
+        """Unverified for the whole `ws_reverify_s` (or never verified): with the smoother on,
+        such a book is served only after its re-verify is sent."""
+        ts = self._last_verified_ts.get(slug)
+        return ts is None or (now - ts) > self.ws_reverify_s
+
+    def _bs_need(self, slug: str, now: float) -> Optional[tuple[int, bool]]:
+        """This book's `/book` send need this cycle as `(rank, ordinary)`, or None. Rank 0 =
+        PRIORITY must-read (forced fallback read; re-verify past the bound), 1 = ORDINARY
+        must-read (C-a stale re-read), 2 = lead-window re-verify (still serves if deferred).
+        Cache reads only, the seam's own rules."""
+        fallback = self._ws_down_since is not None
+        if not self._bs_servable(slug, now):
+            if not fallback:
+                return (1, True)
+            if self._fb_rest_ok is not None and slug not in self._fb_rest_ok:
+                return None                  # the fallback budget skips it: no send at all
+            return (0, False)
+        if self._bs_past_bound(slug, now):
+            return (0, False)
+        ts = self._last_verified_ts[slug]
+        return (2, False) if (now - ts) > self.ws_reverify_s - BOOK_SMOOTH_LEAD_S else None
+
+    def _bs_servable(self, slug: str, now: float) -> bool:
+        """Would the seam serve this book from the ws cache (the OR-rule; a dead book with a young
+        frame is RECOVERED by `_ws_try_serve`)? Cache reads only."""
+        if self._ws_down_since is not None and self._ws_cache_frozen(now):
+            return False
+        md = self.book_feed.get_book_md(slug)
+        if md is None:
+            return False
+        age = transact_age_s(md.get("transactTime"), now)
+        young = age is not None and age <= self.ws_stale_s
+        return young or (slug not in self._ws_dead_books and self._ws_socket_live(now))
+
+    def _bs_key(self, slug: str) -> float:
+        """Queue key: the later of last verification and last smoother send. A book whose
+        send fails or disagrees still moves to the back, so broken books cannot starve the slate."""
+        return max(self._last_verified_ts.get(slug, float("-inf")),
+                   self._bs_last_try.get(slug, float("-inf")))
+
+    def _bs_plan(self, now: float, slugs: Iterable[str]) -> None:
+        """Grant this cycle's free slots by (rank, queue key, held
+        inventory first, slug). Ordinary grants also respect the ordinary sub-limit."""
+        self._bs_plan_cycle = self.cycle_index
+        total, ordn = self._bs.free(time.monotonic())
+        cand = []
+        for s in slugs:
+            need = self._bs_need(s, now)
+            if need is not None:
+                # A carried position outranks a flat book within its rank by ONE window of queue
+                # key: a head start, not a veto, so rotation stays bounded.
+                flat = self.inventory.get(s, _ZERO) == _ZERO
+                cand.append((need[0], self._bs_key(s) - (0.0 if flat else BOOK_SMOOTH_WINDOW_S),
+                             flat, s, need[1]))
+        cand.sort()
+        granted: dict[str, bool] = {}
+        reverifies = 0
+        for _rank, _k, _flat, s, ordinary in cand:
+            if total <= 0:
+                break
+            if ordinary and ordn <= 0:
+                continue
+            # A servable book's priority need is a RE-VERIFY: those are sent ONLY on a grant, so
+            # the grants must fit the per-cycle cap or a granted book would go dark on it.
+            is_reverify = not ordinary and self._bs_servable(s, now)
+            if is_reverify and reverifies >= WS_REVERIFY_MAX_PER_CYCLE:
+                continue
+            reverifies += int(is_reverify)
+            granted[s] = ordinary
+            total -= 1
+            ordn -= int(ordinary)
+        self._bs_granted = granted
+
+    def _bs_take(self, slug: str, cls: str, s0: MutableMapping[str, Any], *,
+                 ordinary: bool) -> bool:
+        """One in-cycle `/book` send: True = send it, False = deferred (`bs_deferred_<cls>`). A
+        planned book spends its own grant; an unplanned send (either class) only a slot no
+        unvisited grant reserves."""
+        if self._bs_plan_cycle != self.cycle_index:
+            self._bs_plan(time.time(), list(self.ticks))    # a caller outside the quote loop
+        planned = self._bs_granted.pop(slug, None) is not None
+        res_t = res_o = 0
+        if not planned:
+            # ⛔ EVERY unplanned in-cycle send leaves the unvisited grants their slots, or slate
+            # order (not the plan's rotation) would decide who is served.
+            res_t = len(self._bs_granted)
+            res_o = sum(1 for o in self._bs_granted.values() if o) if ordinary else 0
+        ok = self._bs.try_take(time.monotonic(), ordinary, res_t, res_o)
+        s0["bs_attempted"] = s0.get("bs_attempted", 0) + 1
+        if ok:
+            self._bs_last_try[slug] = time.time()
+            s0["bs_sent"] = s0.get("bs_sent", 0) + 1
+            if not ordinary:
+                s0["bs_sent_priority"] = s0.get("bs_sent_priority", 0) + 1
+        else:
+            s0[f"bs_deferred_{cls}"] = s0.get(f"bs_deferred_{cls}", 0) + 1
+        return ok
+
+    async def _bs_wait(self, slug: str) -> None:
+        """A PRIORITY send outside the quote pass (startup sweep, teardown flatten): WAIT for a
+        slot, never skip the read. No-op when OFF."""
+        if self._bs is None:
+            return
+        while not self._bs.try_take(time.monotonic(), False):
+            await asyncio.sleep(max(0.05, self._bs.retry_in(time.monotonic())))
+        self._bs_last_try[slug] = time.time()
+        for k in ("bs_attempted", "bs_sent", "bs_sent_priority"):
+            self._s0_count(k, 1)
+
     def _mark_ws_book_dead(self, slug: str, why: str) -> None:
         """REST-ONLY for THIS book until a genuinely fresh WS frame arrives for it.
 
-        ⛔ ONE OWNER OF THE TRANSITION [2026-09-04]. Two detectors reach it — the
+        ⛔ ONE OWNER OF THE TRANSITION. Two detectors reach it — the
         `WS_STALE_CACHE_DEAD_N` re-verify streak, and the fresh-guard-refusal evidence in
         `_ws_dead_by_guard` — and a second copy of the mark is how two rails come to disagree
         about what "dead" means. `_ws_book_or_none` owns the RECOVERY (young content clears it).
@@ -6766,7 +6778,7 @@ class PolyMaker:
 
     def _ws_dead_by_guard(self, slug: str) -> None:
         """A crossing-guard refusal on a FRESH read is proof the served WS frame is stale
-        [2026-09-04, the private design notes].
+        (the private design notes).
 
         THE FOUR CONJUNCTS, and each one is load-bearing:
           · the guard's own read was `rest_fresh` and it REFUSED — an `unread` refusal saw no
@@ -6800,9 +6812,34 @@ class PolyMaker:
         except Exception as exc:                            # never fatal
             log.debug(f"_ws_dead_by_guard({slug}) skipped: {safe_exc(exc)}")
 
+    def _ws_cache_frozen(self, now: float) -> bool:
+        """Near-cap grace: the ws cache is FROZEN until a frame POST-DATES the outage (see the
+        fallback branch of `_read_book_md`). Unknown frame age → frozen, the conservative side."""
+        _lfa = getattr(self.book_feed, "last_frame_age", None)
+        try:
+            # Same guard as `_ws_socket_live`: a feed stand-in / partially-built cache
+            # must not throw — an escape here leaves run_cycle mid-read beside live
+            # inventory. Unknown age → frozen, the conservative side.
+            _age = _lfa(now) if _lfa is not None else None
+        except Exception:
+            _age = None
+        return (self._ws_nearcap_grace
+                and not (_age is not None and now - _age > self._ws_last_down_ts))
+
+    def _ws_fallback_servable(self, slug: str, now: float) -> bool:
+        """Would the fallback read seam serve this book from the ws cache right now (no forced
+        REST)? Cache reads only; unknown → False (it then competes for a REST slot)."""
+        if self.book_source != "ws" or self.book_feed is None or self._ws_cache_frozen(now):
+            return False
+        try:
+            md = self.book_feed.get_book_md(slug)
+        except Exception:
+            return False
+        return md is not None and self._ws_book_servable(slug, md, now)
+
     def _ws_book_servable(self, slug: str, md: dict, now: float) -> bool:
         """The OR-rule, ONE copy: this cached book may be believed iff it is not WS-dead and
-        (its content is young OR the socket is provably live) [receipt freshness 2026-08-13].
+        (its content is young OR the socket is provably live).
 
         The two callers are `_ws_try_serve` (may we QUOTE off this book) and
         `_ws_guard_witness` (may this book witness against a frozen REST origin). They ask the
@@ -6867,8 +6904,26 @@ class PolyMaker:
             # Lazy plan for any path that reaches the seam outside the quote loop (and so the
             # ordering rule cannot be bypassed by a caller that forgot to plan).
             self._plan_reverifies(now)
-        if (slug in self._reverify_allowed and self._reverify_due(slug, now)
-                and stats.ws_reverifies < WS_REVERIFY_MAX_PER_CYCLE):
+        if self._bs is None:
+            _do_reverify = (slug in self._reverify_allowed and self._reverify_due(slug, now)
+                            and stats.ws_reverifies < WS_REVERIFY_MAX_PER_CYCLE)
+        else:
+            # SMOOTHER: eligible from the lead; past the bound with no send → DARK, never served.
+            # ⛔ GRANT-ONLY: `_bs_plan` owns the order (rank, rotation, the
+            # per-cycle cap); a first-come send here lets two failing books starve the slate.
+            if self._bs_plan_cycle != self.cycle_index:
+                self._bs_plan(now, list(self.ticks))
+            _granted = slug in self._bs_granted
+            _do_reverify = (_granted and self._bs_need(slug, now) is not None
+                            and stats.ws_reverifies < WS_REVERIFY_MAX_PER_CYCLE
+                            and self._bs_take(slug, "reverify", stats.s0, ordinary=False))
+            if not _do_reverify and self._bs_past_bound(slug, now):
+                if not _granted:          # a taken-and-refused grant is counted by `_bs_take`
+                    stats.s0["bs_attempted"] = stats.s0.get("bs_attempted", 0) + 1
+                    stats.s0["bs_deferred_reverify"] = \
+                        stats.s0.get("bs_deferred_reverify", 0) + 1
+                return _BS_DARK
+        if _do_reverify:
             stats.ws_reverifies += 1
             self.ws_reverifies += 1
             # ws_touch / ws_tt are the compare's SNAPSHOT of the LIVE feed frame, taken before its
@@ -6923,6 +6978,9 @@ class PolyMaker:
                         self._ws_stale_cache_streak.pop(slug, None)
                 else:
                     self._ws_stale_cache_streak.pop(slug, None)
+            elif self._bs is not None:
+                # SMOOTHER: a failed re-verify is no verification — dark, never served stale.
+                return _BS_DARK
         else:
             # ⛔ SEEDED **DUE**, NOT SEEDED FRESH. `setdefault(slug, now)` handed every book a
             # full `ws_reverify_s` of UNVERIFIED quoting at first serve — the only per-book freeze
@@ -6946,9 +7004,8 @@ class PolyMaker:
         Shared by the §7-4 audit and the periodic re-verify — two copies of this classification
         would drift.
 
-        ⛔ A CALLER MUST HANDLE ALL FIVE verdicts: omitting `_WS_CMP_AGREE_STALE_TT` is exactly
-        how `_ws_audit` came to test `verdict == _WS_CMP_AGREE` and let the fifth fall through
-        into its divergence branch.
+        ⛔ A CALLER MUST HANDLE ALL FIVE verdicts: testing only `verdict == _WS_CMP_AGREE` lets
+        `_WS_CMP_AGREE_STALE_TT` fall through into a divergence branch.
 
         • `_WS_CMP_UNAVAILABLE`    — the REST read failed or returned no book. No verdict.
         • `_WS_CMP_AGREE`          — touch PRICES match at the SAME transactTime.
@@ -6970,9 +7027,13 @@ class PolyMaker:
         ws_touch = (ws_bid, ws_ask)
         ws_tt = ws_md.get("transactTime")
         stats.requests += 1
+        stats.s0["other_requests"] = stats.s0.get("other_requests", 0) + 1   # S0
         try:
             book = await self.client._fetch_book(slug, fresh=True)
         except Exception as exc:
+            if isinstance(exc, _PRESEND_REFUSALS):                     # S0b, tape only
+                stats.s0["book_read_presend_refused"] = \
+                    stats.s0.get("book_read_presend_refused", 0) + 1
             log.warning(f"ws-{why} REST read failed for {slug}: {exc!r} — skipped")
             return _WS_CMP_UNAVAILABLE, None, ws_touch, ws_tt
         rest_md = book.get("marketData") if isinstance(book, dict) else None
@@ -7003,9 +7064,8 @@ class PolyMaker:
         re-verify: the two differ in when they fire and what they do with the answer, never in
         how a disagreement is judged.
 
-        ⛔ COUNTER ERA — `ws_audit_divergences` is only meaningful from the  fix
-        (2026-08-20) forward, and the teardown line that prints it spans that break; pre-fix
-        counts are UNJUDGEABLE and must not be compared against a post-fix one.
+        ⛔ COUNTER ERA — `ws_audit_divergences` before 2026-08-20 is UNJUDGEABLE and must not
+        be compared against a later count.
 
         ⛔ AND `ws_audit_agree_stale_tt` MUST BE PRINTED BESIDE THEM, not folded into agreement.
         The audit slug is EXEMPT from the periodic re-verify, so the stale-cache streak — the ws
@@ -7049,15 +7109,13 @@ class PolyMaker:
                   f"repeats, halt and fall back to --book-source rest.")
 
     def _seed_touch(self, slug: str, tick: Decimal) -> Optional[tuple[Decimal, Decimal]]:
-        """The prices to quote this EMPTY book at, or None = keep skipping it [P1b].
+        """The prices to quote this EMPTY book at, or None = keep skipping it.
 
-        FOUR conditions, ALL required, and every one of them fails towards today's behaviour
-        (skip). The CALLER owns the fifth and strictest one — the book must be EMPTY on BOTH
+        FOUR conditions, ALL required, and every one of them fails towards skipping. The CALLER owns the fifth and strictest one — the book must be EMPTY on BOTH
         sides.
           1. the book is on the launcher's `--seed-last-touch-slugs` list — a DECLARED NON-SPORTS
-             fixed seat. ⛔ THE WHOLE ELIGIBILITY TEST, and it is not `_slate_pinned`
-            : that set is written only from a hot-slate
-             entry, so requiring it made the seed dead on every declared seat on a run with no
+             fixed seat. ⛔ THE WHOLE ELIGIBILITY TEST, and it is not `_slate_pinned`:
+             that set is written only from a hot-slate entry, so requiring it would make the seed dead on every declared seat on a run with no
              slate file — while `_slate_pinned` on its own would let a declared SPORTS seat seed
              (the reseater pins those too). The argv list already carries both halves of the
              population, resolved where the class rules live
@@ -7101,6 +7159,10 @@ class PolyMaker:
                                                                         (slug, "ask")}
         self._unresolved_refused = getattr(self, "_unresolved_refused", set()) - {
             (slug, "bid"), (slug, "ask")}
+        self._ban_held = getattr(self, "_ban_held", set()) - {(slug, "bid"), (slug, "ask")}
+        if self._bs is not None:
+            self._bs_held -= {(slug, "bid"), (slug, "ask")}
+            self._bs_pulled -= {(slug, "bid"), (slug, "ask")}
         self._reach_sized = {k: v for k, v in getattr(self, "_reach_sized", {}).items()
                              if k[0] != slug}
         read_start = time.time()
@@ -7110,7 +7172,14 @@ class PolyMaker:
         # report ~0 and hide a market that is being skipped.
         prev_read = self.last_read_ts.get(slug)
         gap_s = (read_start - prev_read) if prev_read is not None else None
-        md, read_ms, err = await self._read_book_md(slug, stats)
+        try:
+            md, read_ms, err = await self._read_book_md(slug, stats)
+        finally:
+            if self._bs is not None:
+                self._bs_granted.pop(slug, None)  # smoother: an unused grant stops reserving a slot
+        # Set on EVERY read, blanks on a failed one, so no row can pop an earlier cycle's read.
+        self._tape_map("_book_frame")[slug] = (self._book_frame_cells(slug, md) if err is None
+                                               else ("", ""))
         if err is not None:
             await self._skip_market(stats, slug, tick, None, err,
                                     read_ms=read_ms, gap_s=gap_s)
@@ -7119,11 +7188,11 @@ class PolyMaker:
 
         bid, ask, _tob = touch_from_md(md)
         # Stamped HERE, at read time — stamping at write time (end of the quote work +
-        # placements) puts last_trade_age_s on a different clock from read_ms [r7 nit].
+        # placements) puts last_trade_age_s on a different clock from read_ms.
         book_stats = parse_book_stats(md, time.time())
-        # Net-of-self touch, computed BEFORE the quote choice [net-of-self forensics].
-        # ⛔ Computed AFTER `pick_quotes` it ate the RAW touch — so once our own order was alone
-        # at the best of a side, the quote re-derived from OUR OWN price and never followed the
+        # Net-of-self touch, computed BEFORE the quote choice.
+        # ⛔ Computed AFTER `pick_quotes` it eats the RAW touch — so once our own order is alone
+        # at the best of a side, the quote re-derives from OUR OWN price and never follows the
         # market net of us (measured live: a bid pinned for hours, many ticks through the net
         # touch). Real only: a shadow/DRY maker's orders never rest, so the raw touch already IS
         # the market net of us. Belief remainder = size − filled_qty. ⚠️ Belief can OVERSTATE our
@@ -7144,7 +7213,7 @@ class PolyMaker:
         # exists for. It needs its OWN anchor side and nothing else.
         park = self.park.get(slug)
         park_side = park[0] if park is not None else None
-        #: The three park-cycle tape statuses, kept APART [round-3 nit + concern 2]:
+        #: The three park-cycle tape statuses, kept APART:
         #: `park_hold` = the anchor was unreadable and the resting order was KEPT (presence);
         #: `park_cancel` = it was stood down as out-of-position (the opposite of presence, so
         #: folding it into `park_hold` would inflate every presence count read off this tape);
@@ -7152,7 +7221,7 @@ class PolyMaker:
         _park_why: Optional[str] = None
         _park_cancel = False
         _park_dark = False
-        #: The EMPTY-BOOK SEED's prices for this cycle, or None [P1b]. Initialised HERE, above the
+        #: The EMPTY-BOOK SEED's prices for this cycle, or None. Initialised HERE, above the
         #: park branch, because the row's `reason_*` cells read it after the two paths rejoin — and
         #: a PARK book never seeds: it is one-sided BY DESIGN, so `no_two_sided_touch` is not a
         #: state it reaches, and its anchor side is priced by the park assembly.
@@ -7165,7 +7234,7 @@ class PolyMaker:
             my_bid, my_ask = bid, ask
             improved = False
         else:
-            # ⛔ THE EMPTY-BOOK SEED [continuous maker P1b] — the ONLY prices in this method that
+            # ⛔ THE EMPTY-BOOK SEED — the ONLY prices in this method that
             # do not come from a book this cycle read. It exists for one population: a DECLARED
             # non-sports fixed seat whose book came back EMPTY, where `no_two_sided_touch` meant
             # the seat waited for somebody else to make a market before it could quote at all.
@@ -7173,12 +7242,11 @@ class PolyMaker:
             # not yet observed a venue-side empty (four windows unused), so the book-time this
             # addresses is UNMEASURED — the first real night's `no_two_sided_touch` count on the
             # declared seats is the read.
-            # ⛔ `and`, NOT `or` — the book must be EMPTY on BOTH sides
-            # 2026-09-10 BLOCKING 1]. On a ONE-SIDED book the seed is a TAKER order: a book
-            # reopening with a lone ask far above a recorded two-sided touch had us post an ask UNDER a
-            # live offer and get lifted — a full-size fill there is a real loss, from a path
+            # ⛔ `and`, NOT `or` — the book must be EMPTY on BOTH sides. On a ONE-SIDED book the
+            # seed is a TAKER order: a book reopening with a lone ask at 0.60 against a recorded
+            # 0.44/0.47 would have us post an ask at 0.47 UNDER a live offer and get lifted — a fill at 40 lots is ≈ −<n> from a path
             # whose whole justification is passive presence. A one-sided book keeps skipping on
-            # `no_two_sided_touch` exactly as it did before P1b.
+            # `no_two_sided_touch`.
             seeded_touch = (self._seed_touch(slug, tick)
                             if bid is None and ask is None else None)
             if (bid is None or ask is None) and seeded_touch is None:
@@ -7195,7 +7263,7 @@ class PolyMaker:
             q_ask = net_ask if net_ask is not None else ask
             try:
                 if seeded_touch is not None:
-                    # ⛔ AT THE RECORDED TOUCH, NEVER INSIDE IT [P1b]: `pick_quotes` is
+                    # ⛔ AT THE RECORDED TOUCH, NEVER INSIDE IT: `pick_quotes` is
                     # deliberately not called. Improving on prices nobody is showing INVENTS a
                     # market — the seed's only claim is "this is where this book last really had
                     # two sides", and a tick inside that is a claim about a book that has no other
@@ -7203,7 +7271,7 @@ class PolyMaker:
                     my_bid, my_ask, improved = seeded_touch[0], seeded_touch[1], False
                 else:
                     my_bid, my_ask, improved, _ = pick_quotes(q_bid, q_ask, tick)
-                # ── THE JOIN ARM ──────────────────────────────────────────
+                # ── THE JOIN ARM ─────────────────────────────────────────────────────────
                 # ⛔ APPLIED TO THE RESULT, never inside `pick_quotes` — that function is pinned
                 # byte-equal to the shadow collector's copy, and parameterising it would either
                 # break the pin or silently fork the two.
@@ -7216,11 +7284,11 @@ class PolyMaker:
                     my_bid, my_ask, improved = q_bid, q_ask, False
             except ValueError:
                 # Tape the RAW touch, matching every other row's bid/ask columns — the net
-                # values have their own columns [review CONCERN-2].
+                # values have their own columns.
                 await self._skip_market(stats, slug, tick, (bid, ask), "unquotable_touch",
                                         read_ms=read_ms, gap_s=gap_s)
                 return
-            # ⛔ THE SEEDED CYCLE SKIPS THE None-NET HOLD [P1b]: on an EMPTY book both nets are
+            # ⛔ THE SEEDED CYCLE SKIPS THE None-NET HOLD: on an EMPTY book both nets are
             # None, so this block would hold both sides at our own resting prices — which is the
             # ratchet it exists to prevent, applied to a book with no market at all. The seed's
             # prices are the whole point; the self-cross check below still runs.
@@ -7255,13 +7323,13 @@ class PolyMaker:
         # loss/mark machinery.
         if bid is not None and ask is not None:
             self.last_touch[slug] = (bid, ask, self.last_read_ts[slug])
-            # THE EMPTY-BOOK SEED's memory [P1b], mirrored only for the seed-eligible books and
+            # THE EMPTY-BOOK SEED's memory, mirrored only for the seed-eligible books and
             # flushed durably once per cycle by `run_cycle`. ⛔ Two-sided by construction — it
             # hangs off this branch, which is the only place a two-sided touch is established.
             if slug in self.seed_last_touch_slugs:
                 self._durable_last_touch[slug] = self.last_touch[slug]
             # THE SAME CYCLE'S NET SIDES, stamped together so one read_ts dates both
-            #. No second derivation: these are the values computed at the
+            # No second derivation: these are the values computed at the
             # top of this cycle. In DRY/shadow they ARE the raw touch (net == raw above).
             self.last_touch_net[slug] = (net_bid, net_ask)
         # (net_bid/net_ask were computed at the top of the cycle, before the quote choice —
@@ -7293,7 +7361,7 @@ class PolyMaker:
             if inv.copy_abs() >= 1:
                 book_size = min(book_size, int(inv.copy_abs()))
         per_bid, per_ask = sides_allowed(inv, book_cap)
-        # ── THE SUB-CONTRACT REDUCER ────────────────────────────────────────────────
+        # ── THE SUB-CONTRACT REDUCER ─────────────────────────────────────────────────────────
         # `dust_close_size` is None unless 0 < |inv| < 1 AND the fraction clears THIS book's own
         # `minimumTradeQty` AND `lane.fractional_close` is on. When it is a number it is the EXACT
         # held fraction, and it overrides every `int()` clamp below — those clamps all TRUNCATE
@@ -7306,7 +7374,7 @@ class PolyMaker:
         if reduce_only_now and _ZERO < inv.copy_abs() < 1 and dust_size is None:
             # No RUNNABLE close: the residue is under this book's minimum trade quantity, or the
             # lane is `off`. Quote NOTHING and let the teardown report it (the "no runnable
-            # close" rule, poly_close's discipline) — the pre-2026-09-02 behaviour.
+            # close" rule, poly_close's discipline).
             per_bid = per_ask = False
         glob_bid, glob_ask = global_sides_allowed(inv, self.gross_exposure,
                                                   self.max_total_contracts)
@@ -7438,7 +7506,7 @@ class PolyMaker:
         # unknown-basis arm. The |inv| < 1 boundary matches the recovery gate's own carve-out.
         dust = inv.copy_abs() < _ONE
         if self.mark_trip_per_ct <= _ZERO or inv == _ZERO or dust:
-            # A flat book ends any width-shield spell [review CONCERN-1]: without this, a
+            # A flat book ends any width-shield spell: without this, a
             # book that shielded, exited, and re-accumulated into a fresh width breach
             # would log NOTHING for the rest of the process — and the shield log is the
             # sole remaining trace of the width-loss exposure class this redesign unwatches.
@@ -7511,7 +7579,7 @@ class PolyMaker:
                     f"inv {inv:.3f}) — holding both sides, NOT tripped", icon="🛡️")
             elif not shielded:
                 self.width_shielded.discard(slug)
-            # UNKNOWN BASIS arms too [review §2]: an inherited position has no avg_entry
+            # UNKNOWN BASIS arms too: an inherited position has no avg_entry
             # from this run, mark_pnl returns None, and cannot-verify is not clean — the
             # rail built for accumulating positions must not pass silently on the one
             # position class nothing else watches. Effect: inherited inventory exits
@@ -7683,7 +7751,7 @@ class PolyMaker:
                 if _reduces[_s]:
                     # ⛔ DUST HAS A SIZE: a placeable fraction rests at the raw touch like
                     # any other reducer. When `dust_close_size` is None (under the book's minimum,
-                    # or the lane is off) the truncation floor and `park_dark` behave as before.
+                    # or the lane is off) the truncation floor and `park_dark` apply.
                     size_by_side[_s] = (dust_size if dust_size is not None
                                         else min(size_by_side[_s], int(inv.copy_abs())))
                     if dust_size is not None:
@@ -7725,7 +7793,7 @@ class PolyMaker:
                         f"declare it as a --carry on the next run, or hand-close the fraction. "
                         f"It is taped `park_dark`, not `ok`.")
 
-        # ── THE REBATE STEP ──────────────────────────────────────
+        # ── THE REBATE STEP ─────────────────────────────────────────────────────────────
         # OPT-IN (`--rebate-step`), default OFF.
         # ⛔ LAST, AND DELIBERATELY SO. Every stand-down, clamp and reducer above has already
         # written its size, so the ONE thing this can still touch is a side that is allowed and
@@ -7801,7 +7869,7 @@ class PolyMaker:
                     elif _state != "ok":
                         log.info(f"rebate-step: {slug} {_side} sized {_new} (from {_base}), "
                                  f"max {_ceil} at p={my_bid if _side == 'bid' else my_ask}")
-        # ── DUST-AWARE REDUCING SIZE ──────────────────────────────────────
+        # ── DUST-AWARE REDUCING SIZE ────────────────────────────────────────────────────
         # OPT-IN (`--dust-hold`), default OFF: absent the flag this block does nothing.
         # A SUB-CONTRACT residue (0 < |inv| < 1) has no reducing quote worth resting — the
         # reducing side's clamp is `int(|inv|)` = 0, and any sub-step size forfeits its rebate to
@@ -7827,10 +7895,10 @@ class PolyMaker:
                     allow_ask = False
                 # The residue itself, not a size we chose — `normalize()` drops trailing zeros.
                 _rebate_step_status = f"dust:{inv.copy_abs().normalize():f}"
-        # ── THE ADDING SIDE'S CAP ROOM ──
-# `sides_allowed` flips a book to reduce-only only AT `|inv| >= cap` and never SIZED the
-# adding side, so a book one contract under the cap still quoted a FULL size and each fill
-# landed the position past it, overshooting to nearly 2× the cap. The room under the cap IS the ceiling for anything that
+        # ── THE ADDING SIDE'S CAP ROOM ──────────────────────────────────────────────────
+        # `sides_allowed` flips a book to reduce-only only AT `|inv| >= cap` and never SIZES the
+        # adding side, so a book one contract under the cap would quote a FULL size and each fill
+        # land the position past it — a ceiling of 2×size−1 instead of the cap. The room under the cap IS the ceiling for anything that
         # ADDS, and it is applied LAST — after the reduce-only lanes, the workdown boost, the
         # cooldown reducer, the park assembly and the rebate step's RAISE — so every size writer
         # above is bounded by it and no lane can route around it.
@@ -7866,7 +7934,7 @@ class PolyMaker:
                     allow_ask = False
             elif _cap_room < size_by_side[_cs]:
                 size_by_side[_cs] = _cap_room
-        # ── THE SEEDED CYCLE'S SIZE CEILING [P1b, mm-review 2026-09-10] ──────────────────
+        # ── THE SEEDED CYCLE'S SIZE CEILING ───────────────────────────────────────────────
         # ⛔ LAST, AFTER EVERY OTHER CLAMP, AND IT ONLY EVER LOWERS: the cap room, the
         # reduce-only lanes and the rebate step have already voted, and this takes the min of
         # their answer and `SEED_SIZE_MAX`. A seeded quote is the one order in the book placed
@@ -7884,7 +7952,11 @@ class PolyMaker:
                  "ask": qty_at_price(md, "ask", my_ask) if my_ask is not None else None}
         actions: dict[str, str] = {}
         reasons: dict[str, str] = {}
-        for side in ("bid", "ask"):
+        _bs_acted: set[str] = set()      # smoother: sides that acted before any darken (tape)
+        # SMOOTHER: the REDUCING side goes first, so a guard-slot shortage
+        # refuses the adding side first; any refusal darkens the whole book (`_bs_darken`).
+        # OFF: bid first, unchanged.
+        for side in (("ask", "bid") if self._bs is not None and inv > _ZERO else ("bid", "ask")):
             existing = self.resting.get((slug, side))
             action = quote_action(existing.price if existing else None, desired[side])
             # ⛔ A SIZE THE REACH RAIL CLAMPED IS A MATCH, not a wrong size.
@@ -7916,7 +7988,7 @@ class PolyMaker:
             actions[side] = action
             # Labelled BEFORE `_apply_action` runs — it mutates `self.resting`, so a reason
             # derived afterwards would compare the new order against itself.
-            # ⛔ THE SEEDED ROW LABELS ITSELF [P1b]: `quote_reason`'s whole vocabulary describes a
+            # ⛔ THE SEEDED ROW LABELS ITSELF: `quote_reason`'s whole vocabulary describes a
             # decision taken against a book THIS CYCLE READ, and on a seeded cycle there was no
             # such book — `net_unreadable` would be true and useless. Both sides carry it, because
             # the seed is a per-BOOK decision and never one-sided. It decides nothing, like every
@@ -7937,6 +8009,8 @@ class PolyMaker:
                                      # the dust). ⛔ AND IT IS KEYED ON THE SIZE THAT WAS ACTUALLY
                                      # WRITTEN, never on dust merely being HELD.
                                      close_long=(side == "ask" and side == dust_close_side))
+            if self._bs is not None and (slug, side) not in self._bs_held:
+                _bs_acted.add(side)
 
         stats.markets_quoted += 1
         # ⛔ EVERY STAND-DOWN NEEDS ITS OWN `status` VALUE. `allow=(N,N)` alone is ambiguous with
@@ -7949,7 +8023,7 @@ class PolyMaker:
         # poly_mark_trip_episodes) > the park trio > `dust_hold` > `rebate_step` > `ok`.
         # ⚠️ NEVER INFER DURATION FROM `adverse_latch`: on the PROBE lane the ban is TIMED, so
         # read the spell's END off the status column's own boundary, never as run-lifetime.
-        # ⚠️ `mark_trip` cannot appear on a FLAT, un-latched book since 2026-09-02 — the
+        # ⚠️ `mark_trip` cannot appear on a FLAT, un-latched book — the
         # tripwire's stand-down is inventory-conditional in `in_cooldown`. The deadline still
         # exists for episode readers keyed on `trip_until`.
         _status = ("parked_alive_exposure" if slug in self._parked_alive_blocked
@@ -7991,11 +8065,31 @@ class PolyMaker:
         # `action_*` (`place`/`replace` → RESTING) and is overridden by `resting_*_qty`, which is
         # blank here because `_place` returned before `self.resting` was written.
         _reach_off = {_s for _s in ("bid", "ask") if (slug, _s) in self._reach_refused}
-        for _s in _reach_off:
+        # A ban-held side never reached the wire either: taped dark exactly like a reach refusal.
+        _ban_off = {_s for _s in ("bid", "ask") if (slug, _s) in self._ban_held}
+        for _s in _ban_off:
+            self._ban_held.discard((slug, _s))
+        # A smoother-held side never reached the wire: its guard found no `/book` slot. A
+        # side that ACTED before the book went dark keeps its own action, unless `_bs_darken`
+        # then pulled its order (taped `cancel` below).
+        _bs_pulled = ({_s for _s in ("bid", "ask") if (slug, _s) in self._bs_pulled}
+                      if self._bs is not None else set())
+        _bs_off = ({_s for _s in ("bid", "ask") if (slug, _s) in self._bs_held}
+                   - (_bs_acted - _bs_pulled) if self._bs is not None else set())
+        for _s in ("bid", "ask") if self._bs is not None else ():
+            self._bs_held.discard((slug, _s))
+            self._bs_pulled.discard((slug, _s))
+        # A side held AHEAD of its cancel (ban or smoother) still has its live order in
+        # `self.resting`: nothing was sent, so it tapes `hold` at the LIVE order's price.
+        _ban_live = {_s: self.resting[(slug, _s)].price for _s in _ban_off | _bs_off
+                     if (slug, _s) in self.resting}
+        for _s in _reach_off | _ban_off | _bs_off:
             self._reach_refused.discard((slug, _s))
-            # A REPLACE's cancel DID reach the venue, so `cancel` is the truthful action; a
-            # refused PLACE acted on nothing, and blank reads as UNCHANGED in every presence read.
-            actions[_s] = CANCEL if actions[_s] == REPLACE else ""
+            # A REPLACE whose cancel was CONFIRMED (the side no longer rests) tapes `cancel`; a
+            # side ban-held ahead of its cancel tapes `hold`; a refused PLACE acted on nothing,
+            # and blank reads as UNCHANGED in every presence read.
+            actions[_s] = (HOLD if _s in _ban_live
+                           else CANCEL if actions[_s] == REPLACE or _s in _bs_pulled else "")
             desired[_s] = None                       # blanks `sizes` on the write below
             # `reason_*` is left as decided: it says WHY the side was acted on, and its literal
             # set is a documented enum — the refusal itself is named by `hold_cause`.
@@ -8007,21 +8101,25 @@ class PolyMaker:
         for _s in _unresolved_off:
             self._unresolved_refused.discard((slug, _s))
         # ⛔ `cap_room` SITS UNDER THE REACH RAILS AND, LIKE THEM, IS NOT BOUND BY THE
-        # BOTH-SIDES-OFF SHAPE [incident]: the cap-room clamp darkens the ADDING side
+        # BOTH-SIDES-OFF SHAPE: the cap-room clamp darkens the ADDING side
         # while the reducer keeps quoting, so the row is `status=ok` with `allow=(N,Y)` — a shape
         # the derivation below never reaches, and one no other gate would name.
+        # `venue_ban` ranks BELOW the two reach names: the ban check runs after the reach resize,
+        # so a reach refusal on the other side is the more specific statement and is not masked.
         _hold_cause = ("unresolved_cancel" if _unresolved_off
                        else "reach_guard" if _reach_off
+                       else "venue_ban" if _ban_off
+                       else "book_smoother" if _bs_off
                        else "cap_room" if _cap_room_off else "")
         if not _hold_cause and _status == "ok" and not allow_bid and not allow_ask:
-            # ⛔ THE CLOCK GUARD NAMES ITSELF [AMENDMENT 41]: it is one of `reduce_only_now`'s four
+            # ⛔ THE CLOCK GUARD NAMES ITSELF: it is one of `reduce_only_now`'s four
             # terms, and a run whose books all read `reduce_only` cannot tell a wind-down from a
             # final whistle — which is the only thing the guard's own read wants to count.
             _hold_cause = ("clock_guard" if reduce_only_now and clock_guard_now
                            # ⛔ AFTER the clock guard: a resolving book inside the window is
                            # stood down by the whistle first, and that is the read that wants it.
                            else "maintenance_guard" if reduce_only_now and maintenance_guard_now
-                           # ⛔ THE VERIFY MISMATCH NAMES ITSELF TOO [P1b]: it is the SEVENTH
+                           # ⛔ THE VERIFY MISMATCH NAMES ITSELF TOO: it is the SEVENTH
                            # `reduce_only_now` term and the only one produced by a venue
                            # DISAGREEMENT, so folding it into `reduce_only` would hide an
                            # unreconciled book inside the ordinary wind-down population.
@@ -8041,8 +8139,9 @@ class PolyMaker:
         self._last_net[slug] = (net_bid if net_bid is not None else _prev_b,
                                 net_ask if net_ask is not None else _prev_a)
         self._write_quote(stats, slug, tick, (bid, ask),
-                          (None if "bid" in _reach_off else my_bid,
-                           None if "ask" in _reach_off else my_ask), improved=improved,
+                          (None if "bid" in _reach_off else _ban_live.get("bid", my_bid),
+                           None if "ask" in _reach_off else _ban_live.get("ask", my_ask)),
+                          improved=improved,
                           actions=actions, reasons=reasons, queue=queue, inventory=inv,
                           allow=(allow_bid, allow_ask), read_ms=read_ms, gap_s=gap_s,
                           status=_status, book_stats=book_stats, net=(net_bid, net_ask),
@@ -8050,7 +8149,7 @@ class PolyMaker:
                           # cooldown reducer, keyed off `desired` so a disallowed side tapes blank.
                           # Read-only: an argument to the tape writer, it decides nothing.
                           # ⛔ …and the size the reach rail SENT where it clamped that one
-                          #: taping the decided 8 while a 6 rests
+                          # taping the decided 8 while a 6 rests
                           # misreports our own presence on exactly the cycles the rail bit.
                           sizes=tuple(self._reach_sized.get((slug, s), size_by_side[s])
                                       if desired[s] is not None else None
@@ -8068,7 +8167,7 @@ class PolyMaker:
         crossed for 30 s is exactly as unreadable, from a quoting point of view, as one timing out.
         """
         stats.markets_skipped += 1
-        # A skipped cycle judged nothing, so it carries no parked-alive verdict [round-3 nit c].
+        # A skipped cycle judged nothing, so it carries no parked-alive verdict.
         self._parked_alive_blocked.discard(slug)
         # ⛔ A SKIP IS NOT A REQUOTE: the reach-anchor release waits for the book to have been
         # quoted at the NEW size, and a skipped cycle quotes nothing — the order placed under the
@@ -8128,8 +8227,7 @@ class PolyMaker:
         terminal — the venue acked one and filled it 4 s later, so a replacement sized against
         inventory alone can take the position past the reach.
 
-        ⛔ AND THE SHRINK EXEMPTION IS TESTED ON THE BARE ORDER, BEFORE THAT TERM [money-path
-        review 2026-09-07]. Adding unresolved contracts into the worst case the exemption reads
+        ⛔ AND THE SHRINK EXEMPTION IS TESTED ON THE BARE ORDER, BEFORE THAT TERM. Adding unresolved contracts into the worst case the exemption reads
         makes a reducing order stop shrinking `|worst|` by construction, and a pile of unreadable
         parked entries would then REFUSE the flatten, the reduce-only quote and the dust close —
         stranding a position with no exit order ever sent. An order that shrinks `|inv|` is
@@ -8158,8 +8256,52 @@ class PolyMaker:
                             net: tuple[Optional[Decimal], Optional[Decimal]] = (None, None),
                             close_long: bool = False,
                             ) -> None:
+        # S0 TAPE-ONLY: the create/cancel/read-back spent in here counts as `reprice_requests`.
+        self._s0_reprice = True
+        try:
+            await self._apply_action_inner(action, slug, side, price, queue_ahead, improved,
+                                           size, net, close_long)
+        finally:
+            self._s0_reprice = False
+
+    async def _apply_action_inner(self, action: str, slug: str, side: str,
+                                  price: Optional[Decimal], queue_ahead: Optional[Decimal],
+                                  improved: bool, size: Optional[int | Decimal],
+                                  net: tuple[Optional[Decimal], Optional[Decimal]],
+                                  close_long: bool) -> None:
+        if self._bs is not None and (slug, side) in self._bs_held:
+            return          # SMOOTHER: a darkened book — `_bs_darken` already pulled what may not rest
         if action == HOLD:
             return                                   # ⛔ the queue position we are protecting
+        if action in (CANCEL, REPLACE):
+            # ⛔ NO CANCEL UNDER A STANDING BAN. The bucket
+            # refuses the cancel AND its read-back before they leave the box, so the attempt would
+            # only charge `_extra_requests` 2 phantom requests that `_pace` slept on, every cycle, per
+            # stale side. The order stays in `self.resting` at its old price (the venue state is
+            # identical — the cancel could not land) and its price epoch continues. Only an order
+            # `_cancel` would spend a request on is held; the no-order/no-id/shadow branches are
+            # request-free and keep their own path.
+            _order = self.resting.get((slug, side))
+            if _order is not None and _order.order_id is not None and not self.shadow:
+                _ban_until = self._ban_until()
+                if _ban_until is not None:
+                    self._hold_for_ban(slug, side, _ban_until)
+                    return
+        _guard_kw: dict[str, Any] = {}
+        if (self._bs is not None and action in (PLACE, REPLACE) and price is not None
+                and not self.shadow):
+            # SMOOTHER: a guard that will take its REST arm is an ordinary `/book` send, judged
+            # BEFORE the cancel: no slot → the whole BOOK goes dark
+            # (`_bs_darken`) and this side is unsent, taped dark. The witness is judged
+            # here and re-judged after the cancel below.
+            _w = (self._ws_guard_witness(slug)
+                  if self.last_book_src.get(slug) in ("ws", "ws_quiet") else None)
+            _guard_kw["guard_witness"] = _w
+            if _w is None and not self._bs_take(slug, "guard", self._s0, ordinary=True):
+                await self._bs_darken(slug)
+                if (slug, side) not in self.resting:
+                    self._end_price_epoch(slug, side)
+                return
         if action in (CANCEL, REPLACE):
             # `for_replace` is read by the time-at-price clock ONLY: a REPLACE's cancel must not
             # end the price epoch, because the replacement may land at the same price.
@@ -8177,7 +8319,6 @@ class PolyMaker:
                 # `_book_fill` books the fill that breaches the loss cap, and without this the
                 # very next statement re-places the quote we just cancelled — new exposure taken
                 # after the budget is known to be gone, on the book that spent it.
-                #
                 # The replacement is not coming, so the side is dark whatever the action was.
                 self._end_price_epoch(slug, side)
                 return
@@ -8195,9 +8336,8 @@ class PolyMaker:
                     rest_since_ts=_now)
                 self._begin_price_epoch(slug, side, price)
                 return
-            # ⛔ EVERY QUOTE THE WS BOOK PRICED CARRIES THE WITNESS. The
-            # 2026-09-03 adding-only carve-out (and its r2 refinement onto signed inventory) is
-            # retired: on a frozen REST origin it withheld the witness from almost every refusal, all on REDUCING quotes
+            # ⛔ EVERY QUOTE THE WS BOOK PRICED CARRIES THE WITNESS. An adding-only carve-out
+            # withheld the witness from 160/161 refusals, 1,170 s dark, all on REDUCING quotes
             # (the private design notes). The reducing side of an open position
             # is the side we most need resting, and the override is post-only against a NEWER
             # venue stamp that does not cross our price — the same exposure the teardown flatten
@@ -8208,13 +8348,12 @@ class PolyMaker:
             # withhold it: a fractional dust close is a reducing quote priced off this same WS
             # book, and the flag only picks the venue intent (`SELL_LONG`), which
             # `_newer_witness_clears` already reads as a sell. See `_place`'s ws_witness comment.
-            # ⛔ …AND ONLY IF THE WS BOOK ACTUALLY SERVED THIS CYCLE'S READ
-            # 2026-09-07]. `book_source == "ws"` is the run's lane, not this book's: a cycle that
+            # ⛔ …AND ONLY IF THE WS BOOK ACTUALLY SERVED THIS CYCLE'S READ. `book_source == "ws"` is the run's lane, not this book's: a cycle that
             # fell back to REST (`rest_fallback`, `ws_outage`, `rest_reverify`, `ws_capped`)
             # priced this quote off the REST body, and defending it with the retained WS frame is
             # pricing off one book while defending with the other. Same served-source set the
             # dead-marking rail reads (`_ws_dead_by_guard`), never a second one.
-            # ⛔ RESIZE OFF **LIVE** INVENTORY, NOT THE CYCLE-TOP SNAPSHOT [root fix]. Everything above decided on `inv` as it was
+            # ⛔ RESIZE OFF **LIVE** INVENTORY, NOT THE CYCLE-TOP SNAPSHOT. Everything above decided on `inv` as it was
             # at the top of the cycle, but a REPLACE's own cancel ran `_reconcile_order` five
             # statements ago and can have booked the outgoing order as FULLY FILLED. Placing the
             # pre-decided size then breaches the reach and halts the
@@ -8247,16 +8386,70 @@ class PolyMaker:
                 size = int(_permitted)
                 # The tape must report the size that went to the WIRE.
                 self._reach_sized[(slug, side)] = size
+            # ⛔ NO PLACE UNDER A STANDING BAN. The
+            # bucket would refuse the request before it left the box (`venue_budget.try_take`), so
+            # attempting it would only write a durable intent, spend a guard read and — through `_place`'s
+            # generic branch — arm the orphan rail. Same read the quarantine's T3 makes. A read
+            # that raises falls through: `try_take` stays the authoritative refusal.
+            _ban_until = self._ban_until()
+            if _ban_until is not None:
+                self._hold_for_ban(slug, side, _ban_until)
+                self._end_price_epoch(slug, side)
+                return
+            if _guard_kw.get("guard_witness") is not None:
+                # SMOOTHER: re-judged AFTER the cancel round-trip. A witness
+                # lost meanwhile darkens the book; never an unslotted REST read.
+                _guard_kw["guard_witness"] = self._ws_guard_witness(slug)
+                if _guard_kw["guard_witness"] is None:
+                    await self._bs_darken(slug)
+                    self._end_price_epoch(slug, side)
+                    return
+            _ws_ok = self.last_book_src.get(slug) in ("ws", "ws_quiet")
             placed = await self._place(
                 slug, side, price, improved=improved, queue_ahead=queue_ahead, size=size,
-                net=net, close_long=close_long,
-                ws_witness=self.last_book_src.get(slug) in ("ws", "ws_quiet"))
+                net=net, close_long=close_long, ws_witness=_ws_ok, **_guard_kw)
             # The epoch starts only on an order we believe RESTED: a stale epoch from the order we
             # just cancelled would date a future fill from a presence that had a gap in it.
             if placed is None:
                 self._end_price_epoch(slug, side)
             else:
                 self._begin_price_epoch(slug, side, price)
+
+    async def _bs_darken(self, slug: str) -> None:
+        """No `/book` slot ⇒ the BOOK is dark: both sides
+        are held for the cycle and every live ADDING order is cancelled (flat: both sides add).
+        A live REDUCING order keeps resting only while its size ≤ |inventory|. Inventory is re-read
+        per side: a cancel's read-back can book a fill. `_cancel` reads the order endpoint, never
+        `/book`, so it needs no slot; an unconfirmed cancel keeps the order in `resting` and the
+        held book places nothing."""
+        self._bs_held |= {(slug, "bid"), (slug, "ask")}
+        if self._ban_until() is not None:
+            return          # the bucket would refuse the cancels (phantom charges `_pace` sleeps on)
+        for s in ("bid", "ask") if self.inventory.get(slug, _ZERO) >= _ZERO else ("ask", "bid"):
+            order = self.resting.get((slug, s))
+            inv = self.inventory.get(slug, _ZERO)
+            reducing = inv > _ZERO if s == "ask" else inv < _ZERO
+            if order is not None and (not reducing or Decimal(order.size) > abs(inv)):
+                if await self._cancel(slug, s):      # unconfirmed: still resting, not pulled
+                    self._bs_pulled.add((slug, s))
+
+    def _ban_until(self) -> Optional[float]:
+        """`ban_active` on this client's bucket; None when no ban stands. A read that raises
+        falls through as None: `try_take` stays the authoritative refusal."""
+        try:
+            return venue_budget.ban_active(
+                path=venue_budget.state_path(getattr(self.client, "_source_ip", "") or ""))
+        except Exception:
+            return None
+
+    def _hold_for_ban(self, slug: str, side: str, until: float) -> None:
+        """Hold `side` dark this cycle under a box ban; log once per ban."""
+        self._ban_held.add((slug, side))
+        if until != self._ban_hold_logged:
+            self._ban_hold_logged = until
+            log.warning(f"venue ban: placements held until "
+                        f"{_dt.datetime.fromtimestamp(until, _dt.timezone.utc):%H:%M:%SZ} "
+                        f"({max(0, int(until - time.time()))} s)")
 
     def _ws_guard_witness(self, slug: str) -> Optional[tuple[Decimal, Decimal, float]]:
         """`(bid, ask, transact_epoch)` from OUR WS book for `slug`, for the client crossing
@@ -8276,14 +8469,14 @@ class PolyMaker:
         (no `transactTime`) is refused here even though the quote rail serves it — the stamp IS
         the comparison the guard makes.
 
-        ⛔ THE WITNESS RAIL IS THE QUOTE RAIL. It was
-        content-age-only, so a QUIET book (a political/fixed seat unchanged for minutes) had no
-        witness and every placement on it spent a nonced ORIGIN read, which under load held the
-        key. But the maker QUOTES those books off the same cache under the OR-rule: `transactTime`
-        is verified LAST-MUTATION time (refuted.md), so an old stamp on a live socket is a current,
-        untraded book. The risk bound is therefore exactly quoting's — and ⛔ UNDER A KEY HOLD THERE
-        IS NO BOUND: the `WS_REVERIFY_S` re-verify's only mechanism is a fresh ORIGIN read, which
-        returns UNAVAILABLE while the key is held (observed: many books overdue). So
+        ⛔ THE WITNESS RAIL IS THE QUOTE RAIL. Content-age-only, a QUIET book (a political/fixed
+        seat unchanged for minutes) has no witness and every placement on it spends a nonced
+        ORIGIN read — 8 books x 2 sides per cycle, enough to re-trip a key after a lift. The maker QUOTES those books
+        off the same cache under the OR-rule: `transactTime` is verified LAST-MUTATION time
+        (refuted.md), so an old stamp on a live socket is a current, untraded book. The risk
+        bound is therefore exactly quoting's — and ⛔ UNDER A KEY HOLD THERE IS NO BOUND: the
+        `WS_REVERIFY_S` (900 s) re-verify's only mechanism is a fresh ORIGIN read, which returns
+        UNAVAILABLE while the key is held (observed: 19 books overdue, the oldest at 3219 s). So
         a silently-unsubscribed quiet book can witness a post-only placement against a frozen
         touch for as long as the hold lasts. The maker already QUOTES off that same frame, so the
         guard adds no second transport there — this rail never held that risk; it only spent
@@ -8322,6 +8515,7 @@ class PolyMaker:
                      ttl_s: Optional[float] = None,
                      close_long: bool = False,
                      ws_witness: bool = False,
+                     guard_witness: Any = _WITNESS_UNSET,
                      ) -> Optional[RestingOrder]:
         """Send ONE resting quote. `post_only=True` always.
 
@@ -8340,17 +8534,17 @@ class PolyMaker:
         against a frozen REST origin. ⛔ DEFAULT FALSE, and the order stays POST-ONLY either way:
         the witness buys a resting price the frozen REST body would have refused, never a taker
         fill — but the venue ACCEPTS AND RESTS a post-only order priced through the live touch
-        (2026-07-19 A/B, `place_limit_gtc`), so a WS book ahead of reality RESTS the order through
+        (`place_limit_gtc` A/B), so a WS book ahead of reality RESTS the order through
         the true touch and pays that divergence. ⚠️ Post-only is the only bound the code enforces;
         the divergence itself is UNOBSERVED, and the worst case per order is divergence × size
         (one tick on size 10 = <n>).
-        THE RULE AS OF 2026-09-07 [operator]: `_apply_action` passes it on EVERY quote — adding
-        or reducing, dust close included — because the quote path prices off that same WS book;
-        withholding it on reducing quotes cost almost every guard refusal and a long dark stretch over
-        one evening. ⛔ The invariant is unchanged:
-        pass it ONLY where the WS book PRICED the order — `_teardown_flatten` still passes it just
-        on a flatten the WS book itself priced (2026-09-05). Pricing off one book and defending
-        with the other is what left the 09-02 residual behind the touch.
+        THE RULE: `_apply_action` passes it on EVERY quote — adding or reducing, dust close
+        included — because the quote path prices off that same WS book; withholding it on reducing
+        quotes cost 160/161 guard refusals and 1,170 s dark
+        (the private design notes). ⛔ The invariant: pass it ONLY where the WS
+        book PRICED the order — `_teardown_flatten` passes it just on a flatten the WS book itself
+        priced. Pricing off one book and defending with the other leaves a residual behind the
+        touch.
 
         `ttl_s` overrides the run's `--order-ttl-s` for THIS order; `None` means "the run's TTL".
 
@@ -8368,9 +8562,9 @@ class PolyMaker:
         count = self.sizes.get(slug, self.size) if size is None else size
         # ⛔ PRE-SEND REACH GUARD, ON **LIVE** INVENTORY. `_apply_action` decides off the cycle-top `inv`
         # snapshot, but a REPLACE's own cancel runs `_reconcile_order`, which can book the
-        # outgoing order as FULLY FILLED between that snapshot and this send: belief jumped inside
-        # the cancel, the place added the full size against the stale belief, and the sum breached the
-        # reach and halted the run on the next cycle top. The cycle-top halt cannot see
+        # outgoing order as FULLY FILLED between that snapshot and this send: belief 0.25 → 8.25
+        # inside the cancel, plus another 8 against the stale 0.25, gives 16.25 > reach 10 and
+        # halts the run on the next cycle top. The cycle-top halt cannot see
         # an intra-cycle move, so the rail is repeated HERE, at the last point before the wire.
         # ⛔ ONE RULE, TWO CALL SITES: same `_launch_reach` / `_launch_reach_unknown` and the
         # same strict `>` as `_venue_breach` and the parked-alive gate — AT the reach is lawful.
@@ -8394,14 +8588,20 @@ class PolyMaker:
         self._seq += 1
         intent_id = f"{slug}:{side}:{self._seq}"
         if self.state is not None and self.real:
-            self.state.record_intent(intent_id, ticker=slug, side=side, price=price,
-                                     count=count)
+            # ⛔ THE WRITE THAT MAKES THE STALE WINDOW REACHABLE: it precedes every placement, so
+            # an unguarded raise here killed the run on the first failure. Through the helper it
+            # opens the episode instead — and the episode's reduce-only means the placements that
+            # follow cannot ADD exposure the record has not seen.
+            _st = self.state
+            self._durable_write(intent_id, lambda: _st.record_intent(
+                intent_id, ticker=slug, side=side, price=price, count=count))
         # The deadline is stamped HERE so the value we record locally and the value on the wire
         # come from ONE computation. `None` (TTL off) keeps the payload byte-identical.
         # ⛔ A caller that passes `ttl_s` (the teardown flatten) gets a deadline whenever the rail
-        # has not disabled TTL, INDEPENDENT of the lane's quote TTL: flatten closes have rested over an
-        # hour under a venue ban because the probe lane ships no quote TTL and the
-        # flatten's own budget was computed and ignored. Still a second net under our own cancels.
+        # has not disabled TTL, INDEPENDENT of the lane's quote TTL: otherwise flatten closes can
+        # rest for over an hour under a venue ban when the lane ships no quote TTL. Still a second
+        # net under our own cancels. GTD observed on the venue once (`poly_gtd_experiment`, n=1):
+        # the matching engine expired the order unattended ~13 s past its deadline.
         deadline_ts: Optional[float] = None
         good_till_time: Optional[str] = None
         if self.ttl_on or (ttl_s is not None and self._ttl_disabled is None):
@@ -8416,7 +8616,10 @@ class PolyMaker:
             # aggressive (post_only stands); it stops the guard's own frozen REST body refusing a
             # price a NEWER venue stamp says rests. The quote path and the teardown flatten both
             # qualify; nothing may pass it while pricing off REST.
-            _ws_witness = self._ws_guard_witness(slug) if ws_witness else None
+            # SMOOTHER: the caller that slotted (or not) the guard's REST arm passes the witness
+            # it judged, so a book at the `ws_stale_s` edge cannot flip to an unslotted REST read.
+            _ws_witness = (guard_witness if guard_witness is not _WITNESS_UNSET
+                           else self._ws_guard_witness(slug) if ws_witness else None)
             # TWO requests, not one: `place_limit_gtc` fetches the book itself for its crossing
             # guard before it sends. Counting only our own reads understates the live rate ~5x.
             # ⛔ ONE on the witness arm: a witness plus `post_only` (always
@@ -8424,6 +8627,10 @@ class PolyMaker:
             # would overstate the live rate on exactly the path that exists to spend less.
             _charge = 1 if _ws_witness is not None else 2
             self._extra_requests += _charge
+            self._s0_count("reprice_requests" if self._s0_reprice else "other_requests", 1)  # create
+            self._s0_count("other_requests", _charge - 1)                 # the guard read
+            if not self._s0_reprice:
+                self._s0_count("other_order_calls_create", 1)             # S0b, tape only
             resp = await self.client.place_limit_gtc(
                 slug, price, count, label=f"polymm {side}",
                 post_only=True,
@@ -8431,38 +8638,84 @@ class PolyMaker:
                 **({"good_till_time": good_till_time} if good_till_time is not None else {}),
                 **({"ws_touch": _ws_witness} if _ws_witness is not None else {}))
             self._capture_guard_book(slug)
+            self._s0_guard_counts(slug, _charge)
         except PreSendRefusal as exc:
             # The client refused BEFORE any venue call — nothing was placed, KNOWN. The durable
             # intent is a phantom: left in place it reads as `maybe_live_orders` and blocks a
             # sibling lane's start. ONLY this type clears — a generic exception may have a resting
             # order behind it. And no requests happened: un-charge what was pre-charged above.
             self._extra_requests -= _charge
+            self._s0_count("reprice_requests" if self._s0_reprice else "other_requests", -1)
+            self._s0_count("other_requests", -(_charge - 1))
+            if not self._s0_reprice:
+                self._s0_count("other_order_calls_create", -1)            # S0b, tape only
             log.error(f"place refused {slug} {side} @ {price}: {safe_exc(exc)}")
             if self.state is not None and self.real:
-                self.state.clear_order(intent_id)
+                _st = self.state
+                self._durable_write(intent_id, lambda: _st.clear_order(intent_id))
+            return None
+        except asyncio.CancelledError as exc:
+            # REWARD-OWN-SHARE: a cancel AFTER the send (the client stamps `sent_ts` only then) leaves an
+            # unknown outcome; record it, never swallow the cancel.
+            _sent_c = getattr(exc, "sent_ts", None)
+            if _sent_c is not None:
+                self._note_unknown_send(intent_id, slug, side, price, count, _sent_c)
+            raise
+        except venue_budget.VenueBanned as exc:
+            # ⛔ PRE-SEND, BY CONSTRUCTION: `venue_budget.try_take` raises it inside the metered
+            # `_request` funnel BEFORE the wrapped SDK call, and the SDK does not retry — so the
+            # create never left the box. Nothing rested: the intent is a phantom (clear it) and
+            # the orphan rail must NOT arm. Not a `PreSendRefusal` subclass: that type is the
+            # client's caller-bug refusal and lives above `bot/core` in the import graph.
+            # The guard's book read (if any) DID happen; only the create is un-charged.
+            self._extra_requests -= 1
+            self._s0_count("reprice_requests" if self._s0_reprice else "other_requests", -1)
+            if not self._s0_reprice:
+                self._s0_count("other_order_calls_create", -1)            # S0b, tape only
+            self._capture_guard_book(slug)
+            self._s0_guard_counts(slug, _charge)
+            self._hold_for_ban(slug, side, exc.until)
+            if self.state is not None and self.real:
+                _st = self.state
+                self._durable_write(intent_id, lambda: _st.clear_order(intent_id))
             return None
         except Exception as exc:
             # An error is NOT an outcome — we do not know whether the order rested. The intent
-            # stays in the durable record so the teardown sweep and `maker_recover` both see it.
+            # stays in the durable record so the teardown sweep and `poly_cert_reconcile` both see it.
             # ⛔ AND IT ARMS THE ORPHAN RAIL FOR THE REST OF THE RUN: this is the one branch that
             # can leave a REAL resting order with NO entry in `self.resting`, and `poll_fills`
             # normally skips its listing read when nothing rests and nothing is parked — so the
             # orphan would be invisible for the whole run. Never cleared: "the order may have
             # rested" does not expire.
-            self._orphan_suspects += 1
+            # ⛔ REWARD-OWN-SHARE: a venue 4xx is DEFINITIVE NOT-CREATED — the intent is
+            # cleared and the orphan rail is NOT armed. Checked FIRST.
+            _status = getattr(exc, "status_code", None)
+            _sent = getattr(exc, "sent_ts", None)
+            if isinstance(_status, int) and 400 <= _status < 500:
+                self._write_order_event("place_refused", slug, side, None, price, count,
+                                        intent_id=intent_id, sent_ts=_sent)
+                if self.state is not None and self.real:
+                    _st = self.state
+                    self._durable_write(intent_id, lambda: _st.clear_order(intent_id))
+            else:
+                self._orphan_suspects += 1
+                self._note_unknown_send(intent_id, slug, side, price, count, _sent)
             # The guard RAN before the create was attempted, so its book is real evidence about
             # this failure. (Not on the `PreSendRefusal` branch: that refusal happens BEFORE the
             # guard's book read.)
             self._capture_guard_book(slug)
+            self._s0_guard_counts(slug, _charge)
             log.error(f"place failed {slug} {side} @ {price}: {safe_exc(exc)}")
             return None
         if resp is None:
+            self._s0_count("guard_refused_creates", 1)       # S0b: create charge kept, no POST
             # The client's crossing guard refused, or the touch was unreadable. Nothing rested. A
             # refusal on the guard's OWN FRESH read, against a book we served from the WS cache,
             # is evidence the cache is frozen — close it here.
             self._ws_dead_by_guard(slug)
             if self.state is not None and self.real:
-                self.state.clear_order(intent_id)
+                _st = self.state
+                self._durable_write(intent_id, lambda: _st.clear_order(intent_id))
             return None
         # Tape only [I2]. Read HERE, past the `resp is None` return, because that is the one
         # point where an ack is known to have arrived — the client writes its span only on the
@@ -8473,14 +8726,22 @@ class PolyMaker:
         if _lag is not None:
             self._tape_map("_ack_lag_ms")[slug] = _lag
         order_id = venue_order_id(resp)
+        if order_id is not None:
+            self._write_order_event("placed", slug, side, order_id, price, count,
+                                    intent_id=intent_id,
+                                    sent_ts=getattr(self.client, "last_sent_ts", {}).get(slug))
         if order_id is None and not self.client_is_dry:
             # LOUD. A silent None here is what disabled fills, cancels and both caps at once. The
-            # order is still recorded (with a None id) so the sweep and `maker_recover` find it.
+            # order is still recorded (with a None id) so the sweep and `poly_cert_reconcile` find it.
             log.error(f"⚠️ {slug} {side} @ {price}: the venue's create response carried NO `id` "
                       f"(keys={sorted(_order_body(resp))}). The order MAY BE RESTING and cannot "
                       f"be cancelled or polled by id — the teardown sweep is the only backstop.")
+            # REWARD-OWN-SHARE: an id-less ACK is exactly the unknown case.
+            self._note_unknown_send(intent_id, slug, side, price, count,
+                                    getattr(self.client, "last_sent_ts", {}).get(slug))
         if self.state is not None and self.real:
-            self.state.record_placed(intent_id, order_id)
+            _st = self.state
+            self._durable_write(intent_id, lambda: _st.record_placed(intent_id, order_id))
         if self.order_feed is not None and order_id is not None and self.real:
             # The echo watchdog's input: a real placement must echo on the private WS within its
             # deadline. Real only — a dry client's orders never reach the venue.
@@ -8493,6 +8754,10 @@ class PolyMaker:
                              placed_ts=_placed_ts, queue_ahead=queue_ahead, improved=improved,
                              net_bid_place=net[0], net_ask_place=net[1],
                              deadline_ts=deadline_ts, rest_since_ts=_placed_ts)
+        # S0 TAPE-ONLY: the send instant, never the ACK; an id-less ACK keeps None (excluded).
+        if order_id is not None:
+            order.sent_mono = getattr(self.client, "last_sent_mono", {}).get(slug)
+            order.last_ok_read_mono = order.shadow_last_read_mono = order.sent_mono
         self.resting[(slug, side)] = order
         if deadline_ts is not None:
             self.ttl_stamped += 1
@@ -8561,10 +8826,16 @@ class PolyMaker:
         # contracts against every ordinary replace for the whole verify horizon. Read AFTER and
         # the ordinary replace resolves on the spot (`ORDER_STATE_CANCELED`), while the ghost —
         # acked, still trading — answers non-terminal or unreadable and keeps its exposure
-        # counted, which is exactly the case that cost a real loss. It still books any fill
+        # counted, which is exactly the ghost case (`_unresolved_exposure`). It still books any fill
         # taken in the requote window, later and therefore no worse.
         self._extra_requests += 1
+        self._s0_count("reprice_requests" if self._s0_reprice else "other_requests", 1)
+        if not self._s0_reprice:
+            self._s0_count("other_order_calls_cancel", 1)                 # S0b, tape only
+        _cancel_sent = time.time()      # tape only: the orders-tape `sent_ts` of this cancel
         ok = await self.client.cancel_order(order.order_id, slug)
+        self._write_order_event("cancelled" if ok else "cancel_refused", slug, side,
+                                order.order_id, order.price, order.size, sent_ts=_cancel_sent)
         _filled_before = order.filled_qty
         readable = await self._reconcile_order(order)
         # Tape only [I2]: the read-back's own verdict, in the terms this method and
@@ -8747,6 +9018,9 @@ class PolyMaker:
                 self.ttl_expiry_lags.append(past)
                 self._write_ttl("expired", order, observed_ts=now, state=state,
                                 verdict="venue enforced the deadline")
+                self._write_order_event("expired", order.slug, order.side, order.order_id,
+                                        order.price, order.size,
+                                        venue_ts=iso_to_ts(body.get("lastTransactTime")))
             return None
         if verdict == "not_found" and past > 0:
             # Consistent with expiry, and NOT proof of it — a purge looks identical whatever
@@ -8797,8 +9071,8 @@ class PolyMaker:
         """Act on `_observe_ttl`'s verdicts, AFTER the poll loop. Cancel only.
 
         The re-place is left to the next quote cycle: `quote_action` sees an empty side and
-        PLACEs, with a fresh deadline. That keeps this rail on the one path the money-path review
-        has already covered, so a rail defect can only cost quotes, never open exposure.
+        PLACEs, with a fresh deadline. That keeps this rail on the ordinary quote path, so a rail
+        defect can only cost quotes, never open exposure.
         """
         for order, reason in decisions:
             log.warning(f"{order.slug} {order.side}: hard-replacing {order.order_id} — {reason}. "
@@ -8831,8 +9105,8 @@ class PolyMaker:
                     break
             if ro is None and oid in self.pending_reconcile:
                 ro = self.pending_reconcile[oid][0]
-                # ⛔ THE INCIDENT'S OWN CADENCE: every fill in that sweep was
-                # `booked_via=ws` and the ghosts lived 4–24 s — far inside both the parked
+                # ⛔ THE GHOST'S OWN CADENCE: ghost fills arrive `booked_via=ws` and ghosts live
+                # 4–24 s — far inside both the parked
                 # verify's horizon and the store's creation lag, so the WS event is the FIRST and
                 # cheapest place a live ghost is visible. Recording is sync; the re-cancel it asks
                 # for is issued at the top of `poll_fills`.
@@ -8852,12 +9126,14 @@ class PolyMaker:
                 continue
             if self._book_fill(ro, _order_body({"order": body}), booked_via="ws") is not None:
                 booked_any = True
+                ro.ws_cum = ro.filled_qty                  # TAPE-ONLY, the 300 s shadow
+            self._shadow_ws_seen(oid, _amount(body.get("cumQuantity")))
         # ⛔ The DURABLE record must sync HERE, on the booking path itself: the poll's sync is
         # gated on its OWN fills list, and a ws-booked fill leaves that poll a zero delta — so
         # without this line no path ever wrote the record, and a state file carried the PRIOR
         # run's inventory at opposite sign. Once per drain, not per event.
         if booked_any and self.state is not None and self.real:
-            self.state.set_inventory(self.inventory)
+            self._sync_durable_inventory("*")
         if drained:
             log.info(f"order feed: drained {drained} event(s)")
         # The echo watchdog rides the same per-cycle seam as the drain — liveness was computed and
@@ -8881,7 +9157,10 @@ class PolyMaker:
         if order.order_id is None:
             return False
         self._extra_requests += 1
+        self._s0_count("reprice_requests" if self._s0_reprice else "reconcile_reads", 1)
         body = _order_body(await self.client.get_order(order.order_id))
+        if _amount(body.get("cumQuantity")) is not None:
+            order.last_ok_read_mono = time.monotonic()     # S0; gates the dephase audit (D1)
         self._book_fill(order, body)
         # ⛔ THE ONLY PLACE A CANCEL'S EXPOSURE IS RETIRED. A terminal
         # state read off the ORDER retires it from `_unresolved_exposure`; anything else (a
@@ -8990,6 +9269,8 @@ class PolyMaker:
         self.terminal_verified.discard(oid)
         if first:
             order = entry[0]
+            self._write_order_event("parked_alive", order.slug, order.side, oid, order.price,
+                                    order.size, cum=cum)
             log.error(f"⚠️ {order.slug} {order.side}: PARKED order {oid} is SIGHTED ALIVE at the "
                       f"venue ({why}; state={state or '—'}, cum {cum} vs "
                       f"{self.parked_cum_at_park.get(oid, _ZERO)} at park) after its cancel "
@@ -9033,6 +9314,8 @@ class PolyMaker:
         self._parked_recancel_ts[oid] = now
         self.parked_recancels += 1
         self._extra_requests += 1
+        self._s0_count("other_requests", 1)
+        self._s0_count("other_order_calls_cancel", 1)               # S0b, tape only
         try:
             ok = await self.client.cancel_order(oid, order.slug)
         except Exception as exc:
@@ -9143,6 +9426,8 @@ class PolyMaker:
                     f"makes it ours — but it is NOT adopted: its exposure is UNCOUNTED and a "
                     f"fill on it stays unattributed. Reconcile this run by hand.")
                 self._extra_requests += 1
+                self._s0_count("other_requests", 1)
+                self._s0_count("other_order_calls_cancel", 1)               # S0b, tape only
                 # ⛔ `client.cancel_order` NEVER RAISES — it catches everything and returns False.
                 # The failure must be loud, because this cancel is NOT retried in-run (the retry
                 # would be the per-poll loop this gate exists to stop).
@@ -9170,7 +9455,7 @@ class PolyMaker:
                 # same tape, same loss-cap feed as a verify-recovered fill.
                 if self._book_fill(order, body, late_booked=True) is not None:
                     if self.state is not None and self.real:
-                        self.state.set_inventory(self.inventory)
+                        self._sync_durable_inventory(slug)
                     log.error(f"⛔ {slug} {side}: orphan {oid} was ALREADY {cum} filled before we "
                               f"adopted it — booked now at {price}. Inventory, avg entry and the "
                               f"loss cap were blind to it until this moment.")
@@ -9229,14 +9514,14 @@ class PolyMaker:
         return total
 
     def _unresolved_exposure(self, slug: str, side: str) -> Decimal:
-        """THE ONE HEADROOM TERM: contracts
-        on `side` of `slug` whose cancel was ISSUED but whose fate is not yet KNOWN.
+        """THE ONE HEADROOM TERM: contracts on `side` of `slug` whose cancel was ISSUED but whose
+        fate is not yet KNOWN.
 
-        A cancel acknowledgement is not a terminal state. The venue once acked the cancel of an ask,
-        `_apply_action` placed the replacement against inventory at the reach, and BOTH asks filled
-        seconds later: a breach past the reach.
-        `_parked_alive_size` could not see it — that gate counts a parked order only once a
-        read-back has SIGHTED it alive, and nothing sighted this one before it filled.
+        A cancel acknowledgement is not a terminal state: the venue has acked the cancel of a
+        7-lot ask, the 7-lot replacement went out against inventory −3 (worst case −10, exactly
+        the reach), and BOTH asks filled 4 s later: −17 against a reach of 10.
+        `_parked_alive_size` cannot see that — it counts a parked order only once a read-back has
+        SIGHTED it alive, and nothing sights a ghost before it fills.
 
         So the term is every entry in `pending_reconcile` on this side (the parked-alive set is a
         strict SUBSET of it), less those whose TERMINAL state a read-back has confirmed
@@ -9276,6 +9561,8 @@ class PolyMaker:
             if ignore_due and time.monotonic() < self._teardown_pace_deadline:
                 await asyncio.sleep(TEARDOWN_VERIFY_PACE_S)
             self._extra_requests += 1
+            self._s0_count("other_requests", 1)
+            self._s0_count("other_order_calls_get", 1)               # S0b, tape only
             body = _order_body(await self.client.get_order(oid))
             if _amount(body.get("cumQuantity")) is None:
                 # ⛔ CANNOT-VERIFY NEVER RETIRES A KNOWN-LIVE ORDER. An unreadable per-order read
@@ -9302,7 +9589,7 @@ class PolyMaker:
             fill = self._book_fill(order, body, late_booked=True, booked_via="verify")
             if fill is not None:
                 if self.state is not None and self.real:
-                    self.state.set_inventory(self.inventory)
+                    self._sync_durable_inventory(order.slug)
                 log.warning(f"{order.slug} {order.side}: delayed verify booked {fill.filled_qty} "
                             f"on {oid} — a fill the immediate read missed.")
             # The verify read is a SIGHTING under the same discriminator as every other read. This
@@ -9321,11 +9608,23 @@ class PolyMaker:
             if now >= due:
                 del self.pending_reconcile[oid]
                 self._forget_parked(oid)
+                # Tape only: the verify read's OWN state names the row. FILLED already has
+                # filled_full; a non-terminal read closes only a cancel we sent.
+                _vstate = str(body.get("state") or "")
+                _vevent = {"ORDER_STATE_EXPIRED": "expired",
+                           "ORDER_STATE_CANCELED": "cancelled"}.get(
+                    _vstate, "cancelled" if (origin == "cancel"
+                                             and _vstate != "ORDER_STATE_FILLED") else None)
+                if _vevent is not None:
+                    self._write_order_event(_vevent, order.slug, order.side, oid,
+                                            order.price, order.size,
+                                            venue_ts=iso_to_ts(body.get("lastTransactTime")))
                 # The durable order record retires HERE, with the verify — not at the pop.
                 # Clearing at the pop erased the record before the verify ran; never clearing
                 # accumulated verified-dead records until a crash-restart refused over them.
                 if self.state is not None and self.real:
-                    self.state.clear_order(oid)
+                    _st = self.state
+                    self._durable_write(oid, lambda: _st.clear_order(oid))
 
     # ── fills ────────────────────────────────────────────────────────────────────────────────
 
@@ -9361,36 +9660,48 @@ class PolyMaker:
             # STALE — and leaving it latched walls the recovery walk off forever. Clearing is the
             # safe direction: a real ongoing outage just fails the walk's own reads.
             self._nf_breaker_tripped = False
+            self._nf_window.clear()
             # ⛔ `_orphan_suspects` joins the parked set as a reason to spend the listing read
-            #: after a create ERRORED, "nothing rests and nothing is parked" is the
+            # After a create ERRORED, "nothing rests and nothing is parked" is the
             # state a lost create response leaves, not evidence the account is empty.
             if not self.pending_reconcile and not self._orphan_suspects:
+                # Nothing rests, so the 503-wall hold protects nothing: drop its evidence
+                # rather than let a stale streak HOLD later blips.
+                self._venue_503_streak = 0
+                self._maint_503_hold_since = None
                 return []
-        # ⛔ AN EMPTY RESTING SET NO LONGER SKIPS THE LISTING WHILE ORDERS ARE PARKED [round-3
-        # review]: a ghost survives PRECISELY in that state — every quote cancelled, belief says
+        # ⛔ AN EMPTY RESTING SET DOES NOT SKIP THE LISTING WHILE ORDERS ARE PARKED: a ghost
+        # survives PRECISELY in that state — every quote cancelled, belief says
         # nothing is working, and the venue is still holding orders. The listing read below is
         # then spent on the parked scan alone and the poll returns before the resting loop.
         try:
             self._extra_requests += 1
-            # Slate-scoped at the source [M0.5b-a]: the listing is a retirement HINT and a
+            self._s0_count("listing_reads", 1)
+            # Slate-scoped at the source: the listing is a retirement HINT and a
             # truncation on an account-wide read is invisible; bounding it to our own slugs
             # shrinks that surface (the state authority still decides the pop either way).
             open_orders = await self.client.get_open_orders(slugs=self.slugs)
         except Exception as exc:
             # Cannot-verify is not "nothing filled" — skip this poll rather than invent a state.
+            if (isinstance(exc, _InternalServerError)
+                    and getattr(exc, "status_code", None) == 503):
+                self._venue_503_streak += 1        # the 503-wall evidence
             log.warning(f"open-orders read failed ({exc!r}) — fills UNVERIFIED this poll")
             return []
+        self._venue_503_streak = 0
+        self._maint_503_hold_since = None
         listing_bodies: dict[str, dict] = {}
         for o in open_orders:
             oid = venue_order_id(o)
             if oid:
                 listing_bodies[oid] = _order_body(o)
         still_open = set(listing_bodies)
-        # ── PARKED orders in the OPEN-ORDERS listing [incident] ────────────────
+        self._shadow_followup_tick(listing_bodies, time.monotonic())   # LOG-ONLY
+        # ── PARKED orders in the OPEN-ORDERS listing ──────────────────────────────────────
         # The timely sighting, and it is FREE: the listing has already been read, and a
         # cancelled-and-parked order appearing in it is the venue contradicting our own cancel
-        # echo. Waiting for the parked entry's own verify would be LAG_HORIZON_S late — the
-        # incident's concurrent asks were lifted within a minute. The listing is only a HINT
+        # echo. Waiting for the parked entry's own verify would be LAG_HORIZON_S late — four
+        # concurrent ghost asks have been lifted inside 48 s. The listing is only a HINT
         # for RETIREMENT (it can be truncated); as evidence that an order is ALIVE it is an
         # authority, which is the direction used here.
         # Oldest ghost first, so the poll's re-cancel budget is spent on the longest-standing.
@@ -9399,7 +9710,7 @@ class PolyMaker:
             await self._sight_parked(_oid, str(listing_bodies[_oid].get("state") or ""),
                                      cum=_amount(listing_bodies[_oid].get("cumQuantity")),
                                      presence_is_alive=True)
-        # ── ORPHANS in the same listing ───────────────────────────────────────
+        # ── ORPHANS in the same listing ──────────────────────────────────────────────────
         # The loop above asks "is a PARKED order still listed?"; this asks what nothing asked
         # in-run: "is a LISTED order in no structure of ours at all?" Same free listing, and
         # deliberately BEFORE the empty-resting early return — an orphan survives precisely in
@@ -9410,15 +9721,25 @@ class PolyMaker:
             # resting to read back. Returning here keeps the conditional-poll slot, the
             # not_found breaker and the TTL rail on their own (resting-order) semantics.
             return []
-        # Forced-FULL cadence for the conditional poll: slot 0 of every
-        # CONDITIONAL_POLL_FULL_EVERY successful listings reads every order regardless, so a
-        # listing staler than the per-order endpoint defers a fill by at most N polls. Incremented
-        # only here — a failed listing never advances the slot.
+        # Forced-FULL cadence for the conditional poll:
+        #   input:     a SUCCESSFUL slug-scoped listing this poll; `_last_forced_full_ts`, the
+        #              wall time of the last poll that read every resting order.
+        #   invariant: a listed, cum-unchanged order goes unread for at most FORCED_FULL_S plus
+        #              one poll, independent of the poll cadence. Stamped only here — a failed
+        #              listing or a parked-only return never consumes the slot. Nothing else
+        #              changes: absence, moved cum and TTL still read every poll.
         # `force_full=True` comes from the TEARDOWN call sites: the skip's whole safety argument
         # is "the next poll catches it", and at teardown there is no next poll — a skipped stale
         # listing there loses the flatten's own reducing fill and prints a phantom residual.
-        force_full = force_full or (self._poll_seq % CONDITIONAL_POLL_FULL_EVERY == 0)
-        self._poll_seq += 1
+        _now_ff = time.monotonic()   # a wall-clock step back would delay the forced read
+        _teardown = force_full        # the 300 s shadow never counts a teardown read as a saving
+        if not self.audit_dephase:
+            force_full = force_full or (_now_ff - self._last_forced_full_ts >= FORCED_FULL_S)
+            if force_full:
+                self._last_forced_full_ts = _now_ff
+        # `--audit-dephase`: no global slot — each order's own due time (below) forces its read.
+        if force_full:
+            self._s0["forced_full"] = 1
 
         fills: list[Fill] = []
         nf_this_poll: set[str] = set()
@@ -9430,23 +9751,30 @@ class PolyMaker:
         for key, order in list(self.resting.items()):
             if order.order_id is None:
                 continue
-            if self.conditional_poll and not force_full and not self._ttl_skip_forbidden(order):
-                lbody = listing_bodies.get(order.order_id)
-                if lbody is not None:
-                    lcum = _amount(lbody.get("cumQuantity"))
-                    if lcum is not None and lcum == order.filled_qty:
-                        # PRESENT in the listing (presence contradicts a purge) with an UNMOVED
-                        # cumulative: the read-back would return what we already booked. The rule
-                        # keys on cumQuantity DIRECTLY, never the action, and a missing/unparseable
-                        # listing cum falls through — cannot-verify is not "unchanged". Skipped
-                        # orders cannot reach the pop/park/probe branches (all require
-                        # listing-absence). The not_found streak is deliberately NOT cleared here:
-                        # only an `ok` READ clears evidence.
-                        self.conditional_poll_skips += 1
-                        continue
+            if order.audit_phase is None:
+                order.audit_phase = (self._audit_seq * _AUDIT_PHASE_STEP) % 1.0
+                self._audit_seq += 1
+            # DUE: the wave's forced poll, or (dephase) this order's own age reached FORCED_FULL_S.
+            # A failed read never stamps (`_s0_readback`), so a due order stays due (D1).
+            _due_at = self._audit_due_at(order, order.last_ok_read_mono, FORCED_FULL_S)
+            _due = force_full or (self.audit_dephase
+                                  and (_due_at is None or _now_ff >= _due_at))
+            if not _due and self._skip_eligible(order, listing_bodies):
+                # PRESENT in the listing (presence contradicts a purge) with an UNMOVED
+                # cumulative: the read-back would return what we already booked. The rule
+                # keys on cumQuantity DIRECTLY, never the action, and a missing/unparseable
+                # listing cum falls through — cannot-verify is not "unchanged". Skipped
+                # orders cannot reach the pop/park/probe branches (all require
+                # listing-absence). The not_found streak is deliberately NOT cleared here:
+                # only an `ok` READ clears evidence.
+                self.conditional_poll_skips += 1
+                self._s0_count("readback_skips", 1)
+                continue
             self._extra_requests += 1
+            _filled_before = order.filled_qty
             raw, verdict = await self.client.get_order_ex(order.order_id)
             body = _order_body(raw)
+            _audit = self._s0_readback(order, verdict, body, _due, listing_bodies)
             # The staleness-symmetry MEASUREMENT: whenever a read happens and the listing also
             # carried this order, compare the two cums. This decides whether a "listing unchanged"
             # skip defers fills 0-in-N or routinely — recorded on every run, at zero request cost.
@@ -9478,6 +9806,9 @@ class PolyMaker:
             fill = self._book_fill(order, body)
             if fill is not None:
                 fills.append(fill)
+            self._audit_shadow(order, verdict, body, audit=_audit and not _teardown,
+                               filled_before=_filled_before, now=_now_ff,
+                               listing_body=listing_bodies.get(order.order_id))
             state = str(body.get("state") or "")
             missing_from_listing = order.order_id not in still_open
             # The TTL rail rides the read-back that already happened — zero extra requests. It
@@ -9546,9 +9877,18 @@ class PolyMaker:
         if ttl_cancels:
             await self._apply_ttl_cancels(ttl_cancels)
         # ── the breaker, then the cancel-probes ───────────────────────────────
-        self._nf_breaker_tripped = len(nf_this_poll) > NOT_FOUND_BREAKER
+        _nf_n = len(nf_this_poll)
+        if self.audit_dephase:
+            # Contract § 4: a dephased poll reads ~one audit, so a whole-slate not_found wave is
+            # counted over the FORCED_FULL_S window every audited order is read within — the
+            # count a forced-full poll saw. What a trip refuses is unchanged.
+            self._nf_window = {o: t for o, t in self._nf_window.items()
+                               if _now_ff - t <= FORCED_FULL_S}
+            self._nf_window.update(dict.fromkeys(nf_this_poll, _now_ff))
+            _nf_n = len(self._nf_window)
+        self._nf_breaker_tripped = _nf_n > NOT_FOUND_BREAKER
         if self._nf_breaker_tripped:
-            log.error(f"⛔ {len(nf_this_poll)} distinct orders answered not_found in ONE poll "
+            log.error(f"⛔ {_nf_n} distinct orders answered not_found in ONE poll/audit window "
                       f"WHILE the open-orders listing still carried them (> "
                       f"{NOT_FOUND_BREAKER}) — two endpoints contradicting is a client/route "
                       f"fault signature, not a purge. Probes and retirements REFUSED; the "
@@ -9563,7 +9903,7 @@ class PolyMaker:
                                  if k in alive}
         self._probe_confirmed_gone &= alive
         if self.state is not None and self.real and fills:
-            self.state.set_inventory(self.inventory)
+            self._sync_durable_inventory("*")
         return fills
 
     async def _run_cancel_probes(self, candidates: list[RestingOrder]) -> None:
@@ -9584,6 +9924,8 @@ class PolyMaker:
             if oid is None:
                 continue
             self._extra_requests += 1
+            self._s0_count("other_requests", 1)
+            self._s0_count("other_order_calls_cancel", 1)               # S0b, tape only
             ok, verdict = await self.client.cancel_order_ex(oid, order.slug)
             self.recovery_probe_verdicts[verdict] = \
                 self.recovery_probe_verdicts.get(verdict, 0) + 1
@@ -9660,7 +10002,8 @@ class PolyMaker:
         still_resting = entry is not None and any(
             o.order_id == oid for o in self.resting.values())
         if self.state is not None and self.real and not still_resting:
-            self.state.clear_order(oid)
+            _st = self.state
+            self._durable_write(oid, lambda: _st.clear_order(oid))
         self._reset_walk_if_idle()
 
     def _reset_walk_if_idle(self) -> None:
@@ -9770,7 +10113,7 @@ class PolyMaker:
         before the ledger's proven end). The walk keeps its OWN coverage state — never
         `page_poly_activities.reached`, which reads an empty page and a missing cursor as
         covered (the `[] means flat` shape). An EMPTY page is never coverage, and a FULL
-        page with no cursor is not exhaustion either [mm-review C1.3] — only a short final
+        page with no cursor is not exhaustion either — only a short final
         page proves the ledger's end."""
         if self.shadow or not self.pending_activity_recovery:
             return
@@ -9809,6 +10152,7 @@ class PolyMaker:
             cursor = ""
         if cursor is not None:
             self._extra_requests += 1
+            self._s0_count("other_requests", 1)
             read_ts = now
             try:
                 acts, next_cursor = await self.client.get_activities_page(cursor)
@@ -10026,7 +10370,95 @@ class PolyMaker:
                     f"{fill.filled_qty} on {oid} at {order.price} "
                     f"(venue cum {venue_cum}, path {entry.path}).")
         if self.state is not None and self.real:
-            self.state.set_inventory(self.inventory)
+            self._sync_durable_inventory(order.slug)
+
+    def _durable_write(self, label: str, fn: Callable[[], Any]) -> bool:
+        """Run ONE durable state write. Returns True if it landed.
+
+        ⛔ NOTHING ESCAPES. Every caller is on the money path — `_book_fill` with
+        `self.inventory[slug]` already moved and the accounting, the loss-cap feed and the tape
+        row still to run, or `_place` between the venue ack and the local record. An exception
+        out of here leaves the maker's own books half-written, which is strictly worse than a
+        stale file. So: bare-`Exception` catch, then CLASSIFY.
+
+        • `StateCorrupt` → HALT NOW. The ledger on disk is already unreadable, so retries buy
+          nothing and every further write refuses at the same read.
+        • everything else (`StateLocked` — a RuntimeError, so the old `(OSError, StateCorrupt)`
+          catch let it escape — `OSError`/EROFS/ENOSPC, anything unforeseen) → a STALE EPISODE:
+          log once, keep quoting on memory, retry on the next durable write and at the cycle top.
+
+        ⛔ NOT A HALT ON THE FIRST FAILURE. Belief in memory is
+        still the correct number and the teardown reads memory, so a lock contention or a disk
+        hiccup must cost a retry, not the run. ⛔ BUT NO NEW EXPOSURE WHILE STALE: the episode
+        makes every book reduce-only (`reduce_only_now`'s eighth term), which is also what makes
+        the window REACHABLE — `record_intent` precedes every placement, so without the
+        reduce-only the very next place would just re-enter the episode — and bounds the strand
+        if the process dies inside it. ⛔ And the run HALTS once the record has been stale past
+        `DURABLE_STALE_HALT_S`: this file also carries the loss-cap ledger and the crash record,
+        so a kill while it is stale strands the position.
+
+        ⛔ NO PENDING-DELTA BOOKKEEPING, AND NONE IS NEEDED. Every `MakerStateStore` mutator
+        updates `self._raw` FIRST and only then calls `_write()`, and `_write` replaces this
+        lane's whole subtree from `_raw` — so a failed `add_realized`/`add_rebate`/`record_intent`
+        has already accrued in memory, and the FIRST write that lands flushes all of them
+        together. Re-calling the mutator would double-count; re-calling the WRITE is exact.
+
+        `label` is the book or call site the write came from, for the log only.
+        """
+        if self.state is None or not self.real:
+            return False
+        try:
+            fn()
+        except durable.StateCorrupt as exc:
+            msg = (f"⛔ {label}: the durable state file is CORRUPT ({safe_exc(exc)}) — halting. "
+                   f"Retrying cannot help; preserve it and restore the last good copy (see the operator runbook); never delete or hand-edit. Belief in memory is "
+                   f"correct and the teardown reads it.")
+            self.should_stop = True
+            if self.halt_reason is None:
+                self.halt_reason = msg
+            log.error(msg)
+            return False
+        except Exception as exc:                      # noqa: BLE001 — see the docstring
+            self._durable_stale_err = f"{type(exc).__name__}: {safe_exc(exc)}"
+            if self._durable_stale_since is None:
+                # ⛔ ANCHORED ON THE FIRST FAILURE ONLY, never re-stamped: a per-write stamp
+                # would reset the clock on every retry and the bound would never be reached.
+                self._durable_stale_since = time.monotonic()
+                log.error(f"⛔ {label}: the DURABLE state write FAILED "
+                          f"({self._durable_stale_err}) — every book is REDUCE-ONLY for this "
+                          f"episode, quoting continues on memory, retrying at every durable "
+                          f"write and every cycle top; halts if still stale after "
+                          f"{DURABLE_STALE_HALT_S:.0f}s.")
+            stale_s = time.monotonic() - self._durable_stale_since
+            # ⛔ THE DECISION LINE.
+            if stale_s > DURABLE_STALE_HALT_S:
+                msg = (f"⛔ {label}: the durable record has been STALE {stale_s:.0f}s "
+                       f"(> {DURABLE_STALE_HALT_S:.0f}s) — last error "
+                       f"{self._durable_stale_err}. Halting: the loss-cap ledger and the crash "
+                       f"record share this file, and a kill while stale strands the position.")
+                self.should_stop = True
+                if self.halt_reason is None:
+                    self.halt_reason = msg
+                log.error(msg)
+            return False
+        if self._durable_stale_since is not None:
+            log.warning(f"{label}: durable record re-synced after "
+                        f"{time.monotonic() - self._durable_stale_since:.0f}s stale "
+                        f"(last error {self._durable_stale_err}) — reduce-only lifted.")
+            self._durable_stale_since = None
+            self._durable_stale_err = ""
+        return True
+
+    def _sync_durable_inventory(self, slug: str) -> None:
+        """Write the fill-derived belief to the lane record, through the episode helper.
+
+        `slug` is the book whose booking triggered it, or `"*"` for a whole-map caller; the
+        write is the whole map either way.
+        """
+        if self.state is None or not self.real:
+            return
+        state = self.state
+        self._durable_write(slug, lambda: state.set_inventory(self.inventory))
 
     def _booking_instant_touch(self, slug: str, *, late_booked: bool,
                                ) -> tuple[Optional[Decimal], Optional[Decimal], Optional[float]]:
@@ -10105,7 +10537,7 @@ class PolyMaker:
         touch = None if late_booked else self.last_touch.get(order.slug)
         mid = ((touch[0] + touch[1]) / 2) if touch else None
         # The BOOKING-instant touch, read here rather than at the cycle's book read
-        #. Free (WS cache only) and blank when there is no feed.
+        # Free (WS cache only) and blank when there is no feed.
         f_bid, f_ask, f_age, f_nbid, f_nask = self._booking_instant_touch(
             order.slug, late_booked=late_booked)
         row_ts = ts_override if ts_override is not None else time.time()
@@ -10113,9 +10545,9 @@ class PolyMaker:
         # stamp we booked. `lastTransactTime` is the order's last state transition, which for the
         # increment just detected is the execution that produced it [VERIFIED against recorded
         # live order bodies]. ⚠️ On a body read AFTER a cancel (every REPLACE) this stamps the
-        # CANCEL transition, so an older fill reports ~0 — benign direction. ⚗️ Since 2026-09-07
-        # `_cancel` reads back AFTER the ack, so a REPLACE-booked fill stamps the cancel
-        # transition too, not only the poll path.
+        # CANCEL transition, so an older fill reports ~0 — benign direction. ⚗️ `_cancel` reads
+        # back AFTER the ack, so a REPLACE-booked fill stamps the cancel transition too, not only
+        # the poll path.
         _venue_ts = iso_to_ts(body.get("lastTransactTime"))
         f_lag = (row_ts - _venue_ts) if _venue_ts else None
         # This side's time-at-price epoch, matched to the FILLED order's price. A different
@@ -10171,6 +10603,13 @@ class PolyMaker:
         # Tape only [I1]: which path last moved the belief. Set beside the ONE assignment to
         # `self.inventory`, so the two can never disagree about provenance.
         self._tape_map("_inv_src")[slug] = booked_via
+        # ⛔ THE DURABLE WRITE RIDES THE BOOKING ITSELF, not the caller. `_reconcile_order` — the
+        # `_cancel` READ-BACK and the flatten final read — books through here with NO
+        # `set_inventory` of its own, so otherwise a fill taken in the requote window moves belief
+        # in memory and NOWHERE else, and the record can carry the OPPOSITE SIGN of the position
+        # (−29 recorded against +51 held). Booking is the one seam every path shares; the six
+        # callers' own `set_inventory` calls are redundant, never wrong.
+        self._sync_durable_inventory(slug)
         self.avg_entry[slug] = new_avg
         self.rt_realized[slug] = rt_r
         self.rt_closed[slug] = rt_c
@@ -10187,7 +10626,11 @@ class PolyMaker:
         fill_pnl = (completed[0] - prev_rt) if completed is not None else (rt_r - prev_rt)
         if fill_pnl != _ZERO and self.state is not None and self.real:
             self.session_realized += fill_pnl
-            self.state.add_realized(fill_pnl)
+            # `self.session_realized` above is the authoritative in-memory belief and
+            # `_loss_cap_breach` reads it, so a failed durable write costs the FILE, never the
+            # cap. `_raw["realized_pnl"]` has already accrued; the next landing write flushes it.
+            _st = self.state
+            self._durable_write(slug, lambda: _st.add_realized(fill_pnl))
             breach = self._loss_cap_breach()
             if breach is not None:
                 self.should_stop = True
@@ -10234,8 +10677,7 @@ class PolyMaker:
                 # `latch_rule` is never a constant here, or the tape labels post-change armings
                 # with the rule they are no longer under. `per_ct`/`bar` are taped in every case
                 # as the COVARIATE, not the treatment. `_latch_rule_for` is the ONE place the
-                # per-book control arm can enter — ON EVERY LANE [AMENDMENT 33, operator
-                # 2026-09-09]: a book the LINE named must not latch, or the flag is a no-op the
+                # per-book control arm can enter — ON EVERY LANE: a book the LINE named must not latch, or the flag is a no-op the
                 # operator reads as armed.
                 book_rule = self._latch_rule_for(slug)
                 control = book_rule == LATCH_RULE_CONTROL_OFF
@@ -10267,7 +10709,7 @@ class PolyMaker:
                 else:
                     ban_s, ban_rule = None, LATCH_RULE_LIFETIME_REVERTED
                 first = slug not in self.adverse_latched
-                # ⛔ AMENDMENT 19c — THE ONE THING THE CONTROL ARM SKIPS, AND NOTHING ELSE. The
+                # ⛔ THE ONE THING THE CONTROL ARM SKIPS, AND NOTHING ELSE. The
                 # trigger above was EVALUATED and the arming row below is TAPED under
                 # `latch_rule=off` with `latch_ban_s` blank, so the would-have-armed instant is on
                 # the fills tape — the counterfactual no replay could observe, because every book
@@ -10311,7 +10753,7 @@ class PolyMaker:
                            f" (COVARIATE — the ban is DRAWN from "
                            f"{{{', '.join(f'{a:.0f}' for a in LATCH_BAN_ARMS_S)}}}s "
                            f"independently of it [{ban_rule}]))"))
-                # ⛔ AMENDMENT 19c — THE CONTROL CELL'S LINE, AND IT CARRIES NO ACK. The remainder
+                # ⛔ THE CONTROL CELL'S LINE, AND IT CARRIES NO ACK. The remainder
                 # of this block prints a pasteable `clear_adverse_latch` stanza; on a control cell
                 # there is no latch to clear, and offering one would invite an operator to "fix" a
                 # book that was never held. The trip is still announced.
@@ -10354,6 +10796,9 @@ class PolyMaker:
             self._entry_hs_mean.pop(slug, None)
             self._entry_hs_qty.pop(slug, None)
         self._write_fill(fill)
+        self._write_order_event("filled_full" if cum >= Decimal(order.size) else "filled_partial",
+                                slug, order.side, order.order_id, order.price, order.size,
+                                venue_ts=_venue_ts, cum=cum)
         # ── probe-stats channel: notify-only, debounced, cannot raise ────────────────────────
         # ⛔ The RENDERER is handed over, not its result — rendering at the call site would sit
         # outside `event()`'s swallow.
@@ -10372,6 +10817,328 @@ class PolyMaker:
 
     # ── teardown ─────────────────────────────────────────────────────────────────────────────
 
+    # ── feed quarantine: a low-rate CUSTODY loop (ws_quarantine_2026-09-20 §4.3) ─────────────
+
+    @property
+    def quarantined_s(self) -> float:
+        """Total seconds spent in custody. 0.0 when this run never quarantined."""
+        if self.quarantine_entered_ts is None:
+            return 0.0
+        return max(0.0, time.time() - self.quarantine_entered_ts)
+
+    @property
+    def quarantine_forbids_orders(self) -> bool:
+        """⛔ IN CUSTODY, NO ORDER IS PLACED — on any side, of any size, for any reason (§4.3.5).
+
+        It clears when the gate RELEASES: quarantine's designed end is a verified teardown, and
+        the phases that run then are today's, unchanged.
+        """
+        return self.quarantined and not self.quarantine_released
+
+    @property
+    def quarantine_cancel_status(self) -> str:
+        return "cancel_unverified" if self.cancel_unverified else "confirmed_zero_resting"
+
+    def _quarantine_at_risk(self) -> bool:
+        """ANY locally known possibility of live exposure or a live order — never "belief != 0".
+
+        ⛔ DEVIATION FROM THE DESIGN, RECORDED: §4.5.1 states the teardown gate unconditionally.
+        Applied unconditionally it would hang a genuinely flat, orderless, suspect-free run with
+        no venue row forever on one transient `/positions` 503 — a process with nothing to
+        protect, refusing to exit. That narrowing is the ONLY one taken.
+
+        ⛔ AND IT IS A POSSIBILITY TEST, NOT A BELIEF TEST.
+        Every term below is a state THIS PROCESS ITSELF records as "there may be live exposure or
+        a live order", and each one is exactly the regime in which belief is the wrong witness:
+
+        • `resting` / `pending_reconcile` — quotes we hold, and cancels the venue has not confirmed.
+        • `_orphan_suspects` — the generic `except` on `place_limit_gtc` is, by its own comment,
+          "the one branch that can leave a REAL resting order with NO entry in `self.resting`",
+          and it is NEVER cleared: "the order may have rested" does not expire. `poll_fills`
+          already treats it as co-equal with `pending_reconcile` when deciding to spend a listing.
+        • `pending_activity_recovery` / `unresolved_recovery` — `teardown()` itself calls these
+          "possibly-unbooked fills … realized may be INCOMPLETE" and holds the crash record open
+          over them. Two rails in one function must not disagree about whether that is exposure.
+        • `venue_inventory` — the VENUE's own last answer, read rather than believed. `inventory`
+          moves only on a BOOKED fill, and the regime this gate exists for is precisely the one
+          where fills never got booked; the venue row is already in memory and costs nothing.
+        """
+        return bool(self.resting
+                    or self.pending_reconcile
+                    or self._orphan_suspects
+                    or self.pending_activity_recovery
+                    or self.unresolved_recovery
+                    or any(q != _ZERO for q in self.inventory.values())
+                    or any(q != _ZERO for q in self.venue_inventory.values()))
+
+    def _enter_quarantine(self, cause: str, books: Optional[Mapping[str, str]] = None) -> None:
+        """QUOTING stops, the process does NOT. Idempotent; the first cause is the one kept."""
+        if self.quarantined:
+            return
+        self.quarantined = True
+        self.quarantine_cause = str(cause)
+        self.quarantine_entered_ts = time.time()
+        self.quarantine_books = {str(k): str(v) for k, v in (books or {}).items()}
+        log.error(f"⛔ QUARANTINE run={self.run_id} lane={self.lane}  remedy: none — this "
+                  f"process is HOLDING ITS POSITIONS and will tear down when the venue answers. "
+                  f"For an unconditional exit write abandon.json "
+                  f'{{"run_id": "{self.run_id}", "lane": "{self.lane}"}}')
+        log.error(f"⛔ QUARANTINE run={self.run_id}  cause={cause} books={self.quarantine_books} "
+                  f"gross={self.gross_exposure} resting={len(self.resting)} "
+                  f"parked={len(self.pending_reconcile)}")
+        # ⛔ STAMPED AT ENTRY, NOT AT TEARDOWN [§7.1]. A SIGKILL here must not leave an open
+        # durable record with NO reason — an unstamped record is closable only by hand, and
+        # blocks every later launch.
+        self._persist_quarantine(reason=QUARANTINE_OPEN_REASON)
+        self._quarantine_page()
+
+    def _persist_quarantine(self, *, reason: Optional[str] = None) -> None:
+        if self.state is None or not self.real:
+            return
+        _st = self.state
+        self._durable_write("quarantine", lambda: _st.set_quarantine(
+            cause=self.quarantine_cause, entered_ts=self.quarantine_entered_ts,
+            books=dict(self.quarantine_books), cancel_status=self.quarantine_cancel_status,
+            unconfirmed=list(self.cancel_unverified),
+            quarantined_s=round(self.quarantined_s, 1),
+            escalated=bool(self.quarantine_escalations), run_id=self.run_id))
+        if reason is not None:
+            self._durable_write("quarantine_reason",
+                                lambda: _st.set_record_open_reason(reason))
+
+    def _quarantine_page(self) -> None:
+        """The escalating alarm. ⛔ `ESCALATED` is a property of the PAGE, never of the position:
+        every action rule is unchanged at every level (§4.6)."""
+        now = time.time()
+        if self.quarantine_escalations and now - self._quarantine_escalated_ts < \
+                QUARANTINE_ESCALATE_EVERY_S:
+            return
+        self._quarantine_escalated_ts = now
+        self.quarantine_escalations += 1
+        text = (f"⛔ QUARANTINE run={self.run_id}  page #{self.quarantine_escalations} — "
+                f"{self.quarantined_s:.0f}s in custody, cause={self.quarantine_cause}, "
+                f"{self.quarantine_cancel_status}"
+                + (f" ids={self.cancel_unverified}" if self.cancel_unverified else ""))
+        log.error(text)
+        # ⛔ THE LOG IS NOT A PAGE. `log` here is the STDLIB logger: nothing carries an ERROR to
+        # the operator, the process stays healthy so systemd's OnFailure never fires, and the
+        # escalation ladder — the design's only time-based pressure on an intentionally unbounded
+        # state — would run forever paging nobody. `send_reconcile_alert` is the EXISTING seam for
+        # "unknown/unverifiable venue exposure", which is exactly what custody is: it reaches the
+        # alerts webhook AND Pushover on EVERY LANE (unlike `self._probe_notes`, which
+        # `probe_notify.for_lane` disables off the probe lane), dispatches off the event loop, and
+        # swallows its own failures. The try is belt-and-braces: a page may never raise into
+        # custody.
+        try:
+            alerts.send_reconcile_alert(text)
+        except Exception as exc:                                  # pragma: no cover - defensive
+            log.error(f"🔕 QUARANTINE run={self.run_id}  page #{self.quarantine_escalations} "
+                      f"NOT DELIVERED ({safe_exc(exc)}) — custody continues")
+
+    def _beat_quarantine(self) -> None:
+        """A custody beat. The child is ALIVE and doing the right thing — the beat must say so,
+        or `stray_probe_makers`/opswatch describe it as a healthy quoting maker."""
+        if self.heartbeat is None:
+            return
+        try:
+            self.heartbeat.beat(
+                run_id=self.run_id, cycle_phase="quarantine", quarantined=True,
+                quarantine_cause=self.quarantine_cause,
+                quarantined_s=round(self.quarantined_s, 1),
+                cancel_status=self.quarantine_cancel_status,
+                quarantine_unconfirmed=list(self.cancel_unverified),
+                inventory={k: str(v) for k, v in self.inventory.items() if v != _ZERO},
+                gross_exposure=str(self.gross_exposure), resting=len(self.resting),
+                markets_quoted=0, markets_total=len(self.ticks),
+                mode="shadow" if self.shadow else ("real" if self.real else "dry"))
+        except Exception as exc:                                   # instrumentation never trades
+            log.warning(f"quarantine beat failed: {exc!r}")
+
+    async def _quarantine_sleep(self, seconds: float) -> None:
+        """The tick's own wait. Its own method so the cadence has ONE owner."""
+        await asyncio.sleep(seconds)
+
+    async def _quarantine_read_back_id(self, oid: str) -> None:
+        """⛔ REQUIRED TERMINAL READ-BACK BEFORE RETIRING A DISAPPEARED ID.
+
+        Listing absence is ALSO the venue's word for FILLED (`poll_fills`'s docstring): the
+        listing is a retirement HINT, never the authority, and the pop keys on the per-order
+        STATE. An id disappears at most once, so this costs one request per id, once.
+        """
+        if oid in self._quarantine_read_back or oid not in self.pending_reconcile:
+            return
+        try:
+            self._extra_requests += 1
+            self._s0_count("other_requests", 1)
+            self._s0_count("other_order_calls_get", 1)               # S0b, tape only
+            body = await self.client.get_order(oid)
+        except Exception as exc:
+            log.warning(f"quarantine: terminal read-back of {oid} FAILED ({exc!r}) — the order "
+                        f"record STAYS, it is not retired on a read that did not answer")
+            return
+        self._quarantine_read_back.add(oid)
+        if body is None:
+            log.warning(f"quarantine: terminal read-back of {oid} returned no body — "
+                        f"CANNOT-VERIFY, the order record stays")
+            return
+        await self._sight_parked(oid, str(body.get("state") or ""),
+                                 cum=_amount(body.get("cumQuantity")),
+                                 presence_is_alive=False)
+
+    async def _quarantine_tick(self) -> bool:
+        """ONE custody tick. Returns True iff T1–T3 hold (§5.1).
+
+        ⛔ THIS IS NOT `run_cycle`. The complete permitted call set, and nothing else:
+
+          0. `_drain_order_feed()`            0 requests, FIRST — book pushed order events
+          1. `get_open_orders(slugs=...)`     1 — what is resting (T1)
+          2. `_refresh_venue_inventory()`     1 in the common case, 1..20 by ACCOUNT pagination (T2)
+          3. `_recancel_parked(...)`          0 steady, <= PARKED_RECANCEL_MAX_PER_POLL transient
+          4. `get_order(oid)`                 0 steady, one per id that disappeared this tick
+          5. WS reconnect                     the feed client's own backoff, 0 HTTP
+          6. `_venue_breach()`                0, pure, PAGE-ONLY
+
+        ⛔ NO `/book` READ APPEARS HERE AND NONE MAY BE ADDED — not for pricing, not for
+        recovery evidence, not to predict what teardown will do (§5.2: `_teardown_flatten`
+        already owns that decision, in the right order, and fails safe). Steady state is
+        2 requests per `QUARANTINE_TICK_S`, against the 48 grants that latched ban #2.
+        """
+        from bot.core import venue_budget
+        spent_before = self._extra_requests
+        self.quarantine_ticks += 1
+        # ⛔ THE RESET. `_recancels_this_poll` is `poll_fills`'s per-poll budget, and quarantine
+        # never calls `poll_fills`. Forget it and the ENTIRE quarantine gets
+        # PARKED_RECANCEL_MAX_PER_POLL re-cancels and then silently stops — the budget-spent
+        # warning announces once, so the failure mode is invisible.
+        self._recancels_this_poll = 0
+        self._drain_order_feed()                                        # call #0, 0 requests
+        listing_ok, banned = False, False
+        listed: dict[str, dict] = {}
+        try:
+            self._extra_requests += 1                                   # call #1
+            self._s0_count("other_requests", 1)
+            self._s0_count("other_order_calls_listing", 1)               # S0b, tape only
+            for o in await self.client.get_open_orders(slugs=self.slugs):
+                oid = venue_order_id(o)
+                if oid:
+                    listed[oid] = _order_body(o)
+            listing_ok = True
+        except (venue_budget.VenueBanned, venue_budget.VenueRefused) as exc:
+            # ⛔ CAUGHT, AND IT SETS NO `should_stop`. A ban means WAIT: the cadence does not
+            # shorten and the rest of this tick is not attempted against the same bucket.
+            banned = True
+            log.warning(f"quarantine tick {self.quarantine_ticks}: venue budget refused "
+                        f"({exc!r}) — WAITING one tick; nothing is halted")
+        except Exception as exc:
+            log.warning(f"quarantine tick {self.quarantine_ticks}: open-orders listing did not "
+                        f"answer ({exc!r}) — CANNOT-VERIFY, not 'nothing is resting'")
+        positions_ok = False
+        if not banned:
+            try:
+                positions_ok = await self._refresh_venue_inventory()    # call #2
+            except (venue_budget.VenueBanned, venue_budget.VenueRefused) as exc:
+                banned = True
+                log.warning(f"quarantine tick {self.quarantine_ticks}: positions refused "
+                            f"({exc!r}) — WAITING")
+            except Exception as exc:
+                log.warning(f"quarantine tick {self.quarantine_ticks}: positions read raised "
+                            f"({exc!r}) — belief KEPT, flagged uncorroborated")
+        if listing_ok:
+            # call #3 — EVIDENCE-DRIVEN: an id is re-cancelled only because THIS tick's listing
+            # showed it alive. ⛔ `_teardown_cancel_all` is NOT re-run in a loop — G2 stands.
+            # Oldest ghost first, so a spent budget delays the newest, never starves the oldest.
+            still_alive = sorted((o for o in listed if o in self.pending_reconcile),
+                                 key=lambda o: self.pending_reconcile[o][3])
+            self.cancel_unverified = list(still_alive)
+            for oid in still_alive:
+                await self._recancel_parked(oid, self.pending_reconcile[oid][0])
+            # call #4 — the terminal read-back for every id that vanished from the listing.
+            for oid in [o for o in list(self.pending_reconcile) if o not in listed]:
+                await self._quarantine_read_back_id(oid)
+        # call #6 — ⛔ PAGE-ONLY. The state is already no-new-risk; a breach found here is one
+        # more reason to page, not a reason to act blind. It must NOT set `should_stop`.
+        breach = self._venue_breach()
+        if breach is not None:
+            log.error(f"⛔ QUARANTINE run={self.run_id}  venue breach during custody (PAGE "
+                      f"ONLY, nothing is halted and nothing is traded): {breach}")
+        self.quarantine_requests += self._extra_requests - spent_before
+        # T3 — no active ban on THIS client's bucket; cancels are accepted or explicitly refused.
+        bucket = venue_budget.state_path(getattr(self.client, "_source_ip", "") or "")
+        try:
+            ban_free = venue_budget.ban_active(path=bucket) is None
+        except Exception:
+            ban_free = False
+        return bool(listing_ok and positions_ok and ban_free and not banned)
+
+    async def _quarantine_custody(self) -> bool:
+        """Hold custody until T1–T3 hold, or the operator abandons. True = ABANDONED.
+
+        ⛔ UNBOUNDED BY TIME. No clock may call teardown from here: a longer outage does not make
+        a blind flatten safer, it makes it more likely that an operator is the right decider.
+        """
+        while True:
+            self._beat_quarantine()
+            self._persist_quarantine()
+            self._quarantine_page()
+            await self._quarantine_sleep(QUARANTINE_TICK_S)
+            if abandon_requested(self.run_id, self.lane):
+                self._abandon_custody()
+                return True
+            if await self._quarantine_tick():
+                log.error(f"⛔ QUARANTINE run={self.run_id}  the account reads ANSWERED after "
+                          f"{self.quarantined_s:.0f}s — running the four teardown phases now.")
+                self._beat_quarantine()
+                self._persist_quarantine()
+                return False
+
+    def _abandon_custody(self) -> None:
+        self.quarantine_abandoned = True
+        self.quarantine_released = True
+        log.error(f"⛔ ABANDON run={self.run_id} lane={self.lane}  remedy: after this exits, run "
+                  f"scripts.poly_cert_reconcile against this lane — the accounting may be "
+                  f"INCOMPLETE and the record is NOT auto-closable.")
+        log.error(f"⛔ ABANDON run={self.run_id}  custody was DELIBERATELY ABANDONED after "
+                  f"{self.quarantined_s:.0f}s — this is not a recovery and not a normal end. "
+                  f"The four teardown phases run ONCE, best-effort; every safety check INSIDE "
+                  f"them still holds.")
+        self._persist_quarantine(reason=QUARANTINE_ABANDONED_OPEN_REASON)
+
+    async def _quarantine_gate(self) -> None:
+        """⛔ THE GUARANTEE, AND IT LIVES HERE [§4.5.1].
+
+        Gating one transition is not enough: the `--seconds` clock, `pause.json`, the loss cap, a
+        venue breach, memguard, `DURABLE_STALE_HALT_S` and the WS grace edge are all terminal
+        INTENTS — "teardown once verifiable", never "exit now". Putting the rule in `teardown()`
+        itself is what stops any current or future halt site from bypassing it. When teardown's
+        prerequisites and the failed prerequisite are the same thing, a halt destroys the only
+        process that knows what it holds.
+
+        T1–T3 (§5.1), then today's four phases UNCHANGED. ⛔ There is NO price prerequisite —
+        `_teardown_flatten` already owns that decision, in the right order (residual → fresh
+        positions → settled carve → witness rule), and fails safe.
+        """
+        if self.shadow or not self.real or not self._quarantine_at_risk():
+            return
+        # ⛔ A CLIENT THAT CANNOT BE ASKED IS NOT A VENUE OUTAGE. T2 reads
+        # `client._sdk.portfolio.positions`; a client with no `_sdk` is a CONSTRUCTION fault, and
+        # holding custody forever over one would strand the process instead of running the phases
+        # that at least try. The real `PolyUSClient` always carries it, so this is inert in
+        # production and refuses to turn a wiring bug into an unbounded hold.
+        if getattr(self.client, "_sdk", None) is None:
+            log.error("⛔ quarantine gate SKIPPED — this client exposes no positions surface, so "
+                      "T2 cannot be evaluated. This is a wiring fault, not a venue outage; the "
+                      "teardown phases run as they did before quarantine.")
+            return
+        if abandon_requested(self.run_id, self.lane):
+            self._abandon_custody()
+            return
+        if await self._quarantine_tick():
+            return                    # prerequisites PROVEN, not discovered by a phase failing
+        self._enter_quarantine(self.quarantine_cause or "teardown_prereq_unavailable",
+                               self.quarantine_books or {s: "venue reads unavailable"
+                                                         for s in self.ticks})
+        await self._quarantine_custody()
+
     async def teardown(self) -> list[tuple[str, str]]:
         """Run the four phases IN ORDER and return (phase, outcome) for each.
 
@@ -10383,8 +11150,22 @@ class PolyMaker:
         # Post anything still queued BEFORE the phases run: teardown can take ~70 s and a
         # SIGKILL during it would lose the queue entirely.
         self._probe_notes.flush()
+        # ⛔ EVERY EXIT PATH LANDS HERE FIRST. See `_quarantine_gate`.
+        await self._quarantine_gate()
+        # ⛔ ONE OWNER FOR THE RELEASE, AND IT IS THE CHOKE POINT. If the
+        # gate RETURNED, the four phases are about to run, so custody is over by definition — and
+        # `quarantine_forbids_orders` must not survive into them. Setting this inside the gate
+        # instead left every EARLY return (not-at-risk, no positions surface) with the flag still
+        # True on a run that HAD quarantined: it skipped custody AND suppressed the flatten, the
+        # one phase that could reduce. Here it cannot be missed by a path added later.
+        self.quarantine_released = True
         results: list[tuple[str, str]] = []
         for phase in TEARDOWN_PHASES:
+            if phase == "flatten" and self._skip_flatten:
+                # A warm roll: cancel-all, reconcile-pending and the sweep still run; the residual
+                # is left for the successor's `--carry-recorded`. `flatten_outcome` stays None.
+                results.append((phase, WARM_ROLL_FLATTEN_SKIPPED))
+                continue
             handler = getattr(self, f"_teardown_{phase}")
             try:
                 if phase == "flatten" and hasattr(self.client, "recovery_public_reads"):
@@ -10414,10 +11195,10 @@ class PolyMaker:
                 + "the real reason the record is open is UNRECONCILED REALIZED. Closure "
                 "sequence, in order: (1) reconcile the tape against the venue's "
                 "activities and note any venue≠tape gap; (2) note realized/loss_to_date "
-                "from the state file; (3) only THEN close the record by deleting the state "
-                "file, carrying the noted loss forward via --loss-cap on the next launch. "
-                "Do NOT delete before reconciling — deletion discards the durable loss "
-                "ledger, and an understated ledger is the thing this flag exists to stop. "
+                "from the state file; (3) only THEN close the record with "
+                "<run> --lane <lane> --verify-realized — never a reset: deleting "
+                "the state file discards the durable loss ledger, and an understated ledger "
+                "is the thing this flag exists to stop. "
                 "[registered residue: a recovery-aware refusal cause in maker_state]")
         if self.state is not None and self.real:
             # ── CLOSE THE CRASH RECORD — but only on the VENUE's evidence ────────────────────
@@ -10426,9 +11207,18 @@ class PolyMaker:
             # (the 120s horizon exceeds the ~80s teardown window), so without this clear every
             # CLEAN run left opswatch warning "N orders may be RESTING" — a false alarm that
             # trains the operator to ignore the true one. Writing "clean" off our own belief
-            # instead of the venue's answer is the reconcile.py fiction, in the flag that tells
-            # `scripts/maker_recover.py` there is nothing to do.
-            if self._swept_clean and not recovery_open:
+            # instead of the venue's answer is the cannot-verify-as-flat fiction, in the flag that tells
+            # `scripts/poly_cert_reconcile.py --recover-orders` there is nothing to do.
+            if self.quarantine_abandoned:
+                # ⛔ AN ABANDONED RUN NEVER CALLS `end_run` [§4.7.2(6)]. Abandon deliberately
+                # BYPASSES the T1–T3 prerequisite proof, so the accounting may be incomplete
+                # whatever the sweep saw: a best-effort teardown that HAPPENS to sweep clean with
+                # no currently-known recovery entry still knows nothing about fills the custody
+                # loop never booked. Writing `clean_exit=True` here would let the next launch
+                # proceed over exactly the uncertainty that made this reason non-closable.
+                left_record_open = True
+                self.state.set_record_open_reason(QUARANTINE_ABANDONED_OPEN_REASON)
+            elif self._swept_clean and not recovery_open:
                 for _iid in list(self.state.snapshot().orders):
                     self.state.clear_order(_iid)
                 # ⚠️ LATCH RUN-END EXPIRY sits INSIDE the venue-confirmed clean close on purpose:
@@ -10436,7 +11226,7 @@ class PolyMaker:
                 # ("restart is not a re-arm" holds by construction, not by a flag). The
                 # accounting-open branch below does NOT expire, and off-slate latches are never
                 # touched. A mid-run clear still needs the dated operator ack.
-                # ⛔ `_ever_slugs`, NOT `slugs` [continuous maker P1]: a book the hot slate DROPPED
+                # ⛔ `_ever_slugs`, NOT `slugs`: a book the hot slate DROPPED
                 # is off `slugs`, and its latch is still a fact about THIS run — left standing it
                 # would ban that book on the next run for a trip this one took.
                 expired = sorted(s for s in self.adverse_latched if s in self._ever_slugs)
@@ -10460,7 +11250,7 @@ class PolyMaker:
                 # ledger never saw. The record stays open so the next start refuses rather than
                 # trading on an understated loss ledger.
                 left_record_open = True
-                # ⛔ STAMP WHY [review B1]. A venue read cannot see an unbooked fill, so
+                # ⛔ STAMP WHY. A venue read cannot see an unbooked fill, so
                 # `poly_cert_reconcile` must REFUSE this record — without the marker it reads
                 # flat, closes, and writes clean_exit over an understated loss ratchet.
                 self.state.set_record_open_reason("unreconciled_realized")
@@ -10468,10 +11258,20 @@ class PolyMaker:
                 left_record_open = True
                 # The sweep/verify could NOT confirm nothing is resting — the one open-record
                 # cause a fresh venue read actually answers, so this reason is the closable one.
-                self.state.set_record_open_reason("sweep_unverified")
-                # ⛔ Do NOT point this message at `scripts.maker_recover` — it is KALSHI-only and
-                # has been demonstrated reading the wrong venue, printing "the venue confirms
-                # flat" over a live POLY order and writing clean_exit=True.
+                # ⛔ NEVER DOWNGRADE A QUARANTINE-STRENGTH REASON [ws_quarantine §4.7.2(6)]. A run
+                # that held CUSTODY carries a stronger unknown than "did anything rest?": its
+                # realized ledger may be incomplete, because the custody loop runs neither the
+                # pending-reconcile nor the activity-recovery machinery. Overwriting it with the
+                # CLOSABLE reason is exactly the laundering §7.1 forbids — the open-orders-only
+                # self-heal would then close a record whose missing fact is about the PAST.
+                if self.quarantined or self.quarantine_abandoned:
+                    self.state.set_record_open_reason(
+                        QUARANTINE_ABANDONED_OPEN_REASON if self.quarantine_abandoned
+                        else QUARANTINE_OPEN_REASON)
+                else:
+                    self.state.set_record_open_reason("sweep_unverified")
+                # The recovery tool is `scripts.poly_cert_reconcile` (it reads the lane's own
+                # open orders on this venue before closing the record).
                 # ⛔ And confirmation is by API, not the UI: the tool runs with the SAME
                 # credentials that placed the orders, where "nothing in the UI" is also what a
                 # wrong-account login shows.
@@ -10489,10 +11289,7 @@ class PolyMaker:
                        "KEEPING the loss ledger and the carries' basis. Deleting the state "
                        "file named in the refusal is the LAST RESORT — ⚠️ it also discards "
                        "the durable loss ledger (realized_pnl and the cap ratchet reset to "
-                       "zero) and every carry's basis, so note realized/loss_to_date first. "
-                       "Do NOT run the Kalshi recovery tool for "
-                       "this — it is Kalshi-only and would certify a false clean from the "
-                       "wrong venue.")
+                       "zero) and every carry's basis, so note realized/loss_to_date first.")
                 if self._sweep_refused:
                     # Only honest when the venue ACTUALLY refused a cancel — the other two causes
                     # of an unswept exit are not ghosts and must not inherit this diagnosis.
@@ -10611,6 +11408,8 @@ class PolyMaker:
                         banned = "venue ban active"
                 else:
                     self._extra_requests += 1
+                    self._s0_count("other_requests", 1)
+                    self._s0_count("other_order_calls_cancel", 1)               # S0b, tape only
                     self.parked_recancels += 1
                     ok, verdict = await self.client.cancel_order_ex(
                         key, self.pending_reconcile[key][0].slug)
@@ -10651,6 +11450,11 @@ class PolyMaker:
         if self.shadow:
             self.flatten_outcome = "shadow"
             return f"shadow: would flatten {residual}"
+        # ⛔ NO ORDER IS PLACED WHILE IN CUSTODY [§4.3.5, pin 2], asserted at THIS call site and
+        # not at a shared helper. The residual is reported and left, which is the safe direction.
+        if self.quarantine_forbids_orders:
+            return (f"⛔ QUARANTINED — no flatten order placed; residual REPORTED and left: "
+                    f"{ {s: str(q) for s, q in sorted(residual.items())} }")
         # ⛔ READ THE VENUE FRESH, HERE. The gate below decides whether to TRADE, and the scheduled
         # refresh is up to RECONCILE_EVERY_CYCLES old before teardown even starts — then
         # `_teardown_reconcile_pending` sleeps 4×20 s ahead of us. A 60–140 s-old row corroborates
@@ -10716,6 +11520,7 @@ class PolyMaker:
             tick = self.ticks.get(slug)
             if tick is None:
                 continue
+            await self._bs_wait(slug)        # SMOOTHER: priority, waits for a slot, never skips
             try:
                 book = await self.client._fetch_book(slug, fresh=True)
             except Exception as exc:
@@ -10727,16 +11532,15 @@ class PolyMaker:
                 continue
             # Reducing side only, joining the touch: a long is reduced by an ask at the offer.
             side = "ask" if qty > _ZERO else "bid"
-            # ⛔ THE NEWER WITNESS STATES THE TOUCH. The
-            # rule is unchanged — JOIN the touch, never cross — but the book above is a REST read,
-            # and REST reaches ORIGIN, which FREEZES for minutes while our own WS book is current.
-            # That is how a flatten of a short went out one tick behind a live bid, so it rested, the
-            # sweep cancelled it, and the residual carried. So price off whichever of the two
+            # ⛔ THE NEWER WITNESS STATES THE TOUCH. The rule — JOIN the touch, never cross — is
+            # applied to a REST read, and REST reaches ORIGIN, which FREEZES (305–329 s frozen bids
+            # observed) while our own WS book is current: a flatten priced <n> behind a live bid
+            # rests, the sweep cancels it, and the residual carries. So price off whichever of the two
             # books the VENUE stamped later. The comparison is the client's own rule, called not
             # copied. No witness, an unstamped REST body, or a witness failing this maker's WS
             # rails (`_ws_guard_witness`: the OR-rule via `_ws_book_servable`, a readable
             # content stamp, feed up) → REST, exactly as
-            # before. The witness that priced it is the one handed to the crossing guard below.
+            # otherwise. The witness that priced it is the one handed to the crossing guard below.
             _now = time.time()
             _rest_age = transact_age_s((_md or {}).get("transactTime"), _now)
             _ws = self._ws_guard_witness(slug)
@@ -10787,9 +11591,17 @@ class PolyMaker:
             # A flatten that expired inside its own wait would strand the position it was clearing
             # behind an order that quietly stopped existing. It carries a deadline rather than
             # plain GTC EVEN ON A LANE WITH NO QUOTE TTL: the cases this exists for are the process
-            # dying mid-teardown and a venue ban that refuses our own cancels.
+            # dying mid-teardown and a venue ban that refuses our own cancels. The venue's
+            # unattended expiry is observed once (n=1, `poly_gtd_experiment`).
             # ⛔ A FAILED DUST CLOSE MUST NOT HANG THE TEARDOWN — log loudly, leave the residue to
             # be REPORTED below, and keep tearing down. The stray sweep still runs LAST.
+            self._ban_held.discard((slug, side))
+            _guard_kw: dict[str, Any] = {}
+            if self._bs is not None:
+                _w = self._ws_guard_witness(slug) if _src == "ws" else None
+                _guard_kw["guard_witness"] = _w       # judged once, handed to `_place`
+                if _w is None:
+                    await self._bs_wait(slug)  # SMOOTHER: the guard's REST arm is a `/book` send
             try:
                 placed = await self._place(slug, side, price, improved=False, size=amount,
                                            # Tape-only; the REST body did not price a WS order.
@@ -10804,13 +11616,16 @@ class PolyMaker:
                                            # guard's REST read is the same frozen origin, so
                                            # without the witness it refuses our own WS touch as a
                                            # cross. Priced off REST → no witness, as before.
-                                           ws_witness=(_src == "ws"))
+                                           ws_witness=(_src == "ws"), **_guard_kw)
             except Exception as exc:
                 log.error(f"⚠️ flatten: {slug} close for {amount} RAISED — {safe_exc(exc)}. "
                           f"Residual {qty} stays; continuing teardown.")
                 continue
             if placed is not None:
                 flatten_orders[slug] = side
+            if placed is None and (slug, side) in self._ban_held:
+                log.warning(f"⚠️ flatten: {slug} close for {amount} NOT sent — venue ban active. "
+                            f"Residual {qty} stays; continuing teardown.")
             if placed is None and isinstance(amount, Decimal):
                 log.error(f"⚠️ flatten: {slug} FRACTIONAL close for {amount} was not placed — the "
                           f"venue refused or the response was unusable. Dust residual {qty} "
@@ -10841,8 +11656,7 @@ class PolyMaker:
                     + cross_line)
         self.flatten_outcome = "resting_swept"
         return (f"⚠️ RESIDUAL INVENTORY, reported not force-sold: {left}. Flatten by hand with "
-                f"the operator runbook; cancel strays with `scripts.poly_cancel` (the Kalshi recovery tool "
-                f"is Kalshi-only and reads the wrong venue)." + cross_line)
+                f"the operator runbook; cancel strays with `scripts.poly_cancel`." + cross_line)
 
     async def _flatten_cross_residual(self, flatten_orders: dict[str, str]) -> list[str]:
         """PROBE LANE ONLY. After the passive wait: retire THIS PHASE'S OWN flatten orders, then
@@ -10861,18 +11675,21 @@ class PolyMaker:
 
         ⛔ NOT IN DRY/shadow: `client.sell_back` returns a `(0.50, size)` STUB under `_dry_run`.
         """
-        # ⛔ `not self.real` is REDUNDANT-BY-DESIGN, kept deliberately [review r2 CONCERN 3]:
+        # ⛔ `not self.real` is REDUNDANT-BY-DESIGN, kept deliberately:
         # `_teardown_flatten`'s own venue read is `self.real`-gated, so a DRY run places no
         # passive order and `flatten_orders` reaches here empty. Removing this term is
         # therefore GREEN against the DRY pin — it is the second lock, not the first.
         #
-        # ⛔ OPT-IN, DEFAULT OFF [operator decision]. The cross fired on a live run at cycle 1 and paid
-        # the spread to close a residual the next cycle would have carried at the replayed basis. With
-        # `teardown_cross` false this returns [] before any cancel or venue read, so the
-        # teardown is byte-identical to the pre-cef8fd39 passive-only flatten: residual
+        # ⛔ OPT-IN, DEFAULT OFF. A cross pays the spread to close a residual the next cycle
+        # would carry at the replayed basis. With `teardown_cross` false this returns [] before
+        # any cancel or venue read, so the teardown is the passive-only flatten: residual
         # reported, no `Teardown cross` clause, carried by the next cycle.
         if not self.teardown_cross:
             return []
+        # ⛔ NO ORDER IS PLACED WHILE IN CUSTODY [§4.3.5, pin 2] — the second placement call site,
+        # pinned here and not at a shared helper.
+        if self.quarantine_forbids_orders:
+            return ["⛔ QUARANTINED — the teardown cross is NOT attempted; residual left"]
         if self.lane != probe_notify.PROBE_LANE or not self.real or self.shadow:
             return []
         notes: list[str] = []
@@ -10884,7 +11701,7 @@ class PolyMaker:
             # what the passive leg sold. `_book_fill` dedupes on `order.filled_qty`, so this
             # re-read cannot double-count the increment `_cancel` already booked.
             #
-            # ⛔ `order is None` IS NOT "UNREADABLE" [review r2 NIT 5]. Every path that pops a
+            # ⛔ `order is None` IS NOT "UNREADABLE". Every path that pops a
             # resting order — the terminal-and-missing poll pop, the not-found retirement, a
             # confirmed cancel — either BOOKS its final state or PARKS a delayed verify for it,
             # and none of them leaves it live on the venue. Refusing there refused exactly the
@@ -10905,7 +11722,7 @@ class PolyMaker:
                 notes.append(f"{slug}: passive flatten order's final cumQuantity UNREADABLE — "
                              f"no cross")
                 continue
-            # ⛔ A CARRIED BASIS IS NOT OURS TO REALIZE AGAINST [review r2 CONCERN 4]. On a book
+            # ⛔ A CARRIED BASIS IS NOT OURS TO REALIZE AGAINST. On a book
             # seeded at launch, `avg_entry` prices a position this run never opened, so booking
             # a cross against it writes a fabricated realized P&L into the durable cap. Skip:
             # the residual is reported and stays carryable, which is the fail-closed direction
@@ -10952,9 +11769,10 @@ class PolyMaker:
             # A long is disposed of as the bare slug (SELL_LONG at the bid); a short as
             # `slug::short` (SELL_SHORT buying the yes side back at the yes ASK). The translation
             # is `poly_close.py --cross`'s, not composed by hand — a mistranslated short leg
-            # cannot fill AT ALL (the price-space incident).
+            # cannot fill AT ALL.
             token = slug if belief > _ZERO else f"{slug}::short"
             try:
+                await self._bs_wait(slug)    # SMOOTHER: `sell_back` reads the book once
                 vwap, sold = await self.client.sell_back(
                     token, want, label=f"{self.lane} teardown flatten cross")
             except Exception as exc:
@@ -10990,7 +11808,7 @@ class PolyMaker:
             # `avg_entry` and the durable `add_realized` were each booked ONCE, but a doubled row
             # double-counts every per-fill number a reader builds off the tape.
             if self.state is not None and self.real:
-                self.state.set_inventory(self.inventory)
+                self._sync_durable_inventory(slug)
             # The residual is BELIEF AFTER THE BOOKING — the true remainder, and the number the
             # next cycle's recorded carry has to match.
             notes.append(f"{head}, crossed {sold_d} of {want} @ vwap {vwap}, residual "
@@ -11030,6 +11848,8 @@ class PolyMaker:
                 foreign += 1
                 continue
             self._extra_requests += 1
+            self._s0_count("other_requests", 1)
+            self._s0_count("other_order_calls_cancel", 1)               # S0b, tape only
             # ⛔ `cancel_order` returns False rather than raising (it runs in cleanup paths).
             # Counting the CALL as swept records a clean exit over a live order.
             if await self.client.cancel_order(oid, str(slug)):
@@ -11110,6 +11930,46 @@ class PolyMaker:
             setattr(self, name, m)
         return m
 
+    def _book_frame_cells(self, slug: str, md: Optional[dict]) -> tuple[str, str]:
+        """The quote row's `book_transact_time`/`book_recv_ts` for the book just read. Tape only;
+        NEVER RAISES (it sits on the quote path). `book_recv_ts` is the feed's receipt of the
+        frame its cache serves at this instant — blank unless THIS read was a WS serve (the same
+        `last_book_src` the row tapes), so the pair never describes two different books."""
+        try:
+            tt = str((md or {}).get("transactTime") or "")
+            getter = getattr(self.book_feed, "frame_recv_ts", None)
+            ws_served = self.last_book_src.get(slug) in ("ws", "ws_quiet", "ws_degraded")
+            recv = getter(slug) if getter is not None and ws_served else None
+            return tt, "" if recv is None else f"{recv:.3f}"
+        except Exception as exc:
+            log.debug(f"_book_frame_cells({slug}) skipped: {safe_exc(exc)}")
+            return "", ""
+
+    def _game_phase(self, slug: str, cycle: int) -> str:
+        """The quote tape's `game_phase` cell: this book's game `state` off the SAME
+        `latest.json` snapshot the clock guard reads (`_clock_guard_books`, mtime-cached), fetched
+        at most ONCE PER CYCLE — no venue read, and no file read per row.
+
+        Blank = the snapshot carries no row for this slug (a non-sport book, a book past the
+        recorder's `MAX_BOOKS` cap, or no snapshot at all). `unknown` = a row exists but its state
+        is blank (a failed poll), unrecognised, or the row is older than `CLOCK_GUARD_STALE_S`.
+        """
+        cached = getattr(self, "_game_phase_books", None)
+        if cached is None or cached[0] != cycle:
+            cached = (cycle, self._clock_guard_books())
+            self._game_phase_books = cached
+        row = (cached[1] or {}).get(slug)
+        if not isinstance(row, dict):
+            return ""
+        try:
+            age = time.time() - float(row.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            return "unknown"
+        state = str(row.get("state") or "")
+        if age > CLOCK_GUARD_STALE_S or state not in ("pre", "in", "post"):
+            return "unknown"
+        return state
+
     def _write_quote(self, stats: CycleStats, slug: str, tick: Decimal,
                      touch: Optional[tuple[Decimal, Decimal]],
                      quotes: Optional[tuple[Decimal, Decimal]], *,
@@ -11152,7 +12012,7 @@ class PolyMaker:
         # ⚠️ `rotate_tag` names this tape's LAST schema change; an old-header file freezes to
         # rotated/poly_live_mm_quotes.pre-<tag>.csv on the next start. A stale tag would file two
         # different schema boundaries under one archive name.
-        _handle, writer = self._writer(self._quote_path, _QUOTE_HDR, rotate_tag="epoch")
+        _handle, writer = self._writer(self._quote_path, _QUOTE_HDR, rotate_tag="bookframe")
         _resting = tuple(self.resting.get((slug, side)) for side in ("bid", "ask"))
         # ⛔ POPPED ONCE, read twice: the `guard_*` and `guard_ws_*` cells are two halves of ONE
         # guard read, separated in the header only by the schema's append-only rule.
@@ -11178,15 +12038,15 @@ class PolyMaker:
             status, f"{read_ms:.1f}" if read_ms is not None else "",
             f"{gap_s:.3f}" if gap_s is not None else "",
             # shares_traded is :.0f — ":g" caps at 6 significant digits, so past 1e6 the
-            # counter would quantize and Δ-exactness silently dies [r7-C2]. The rest are :g.
+            # counter would quantize and Δ-exactness silently dies. The rest are :g.
             ("" if (book_stats or {}).get("shares_traded") is None
              else f"{(book_stats or {})['shares_traded']:.0f}"),
             *(("" if (book_stats or {}).get(k) is None else f"{(book_stats or {})[k]:g}")
               for k in ("last_trade_px", "last_trade_qty", "last_trade_age_s")),
             "" if net[0] is None else str(net[0]),
             "" if net[1] is None else str(net[1]),
-            self.last_book_src.get(slug, self.book_source),   # book_src [WS-maker book feed]
-            # Intended: blank never zero [G4].
+            self.last_book_src.get(slug, self.book_source),   # book_src
+            # Intended: blank never zero.
             *("" if s is None else str(s) for s in sizes),
             # Believed-resting: the belief REMAINDER `size − filled_qty` — NOT `RestingOrder.size`,
             # which is the size at PLACEMENT and overstates our presence on exactly the cycles
@@ -11218,7 +12078,7 @@ class PolyMaker:
             # Blank on every row that is not an `ok` cycle with BOTH sides refused — including
             # the SKIP path, which never evaluates the gates at all.
             hold_cause,
-            # ── I1/I2. Read/POPPED here, decided nowhere [profit sweep § 7].
+            # ── I1/I2. Read/POPPED here, decided nowhere (profit_sweep_2026-09-08 § 7).
             # ⛔ `self.inventory`, NOT the `inventory` argument: this is the belief
             # `_reach_permits` reads, at the write instant. Always a value — the belief exists
             # on every book — so this column is never blank.
@@ -11230,16 +12090,248 @@ class PolyMaker:
             self._tape_map("_cancel_readback").pop(slug, ""),
             "" if _unres is None else str(_unres),
             self.slate_epoch,
+            self._game_phase(slug, stats.cycle),
+            # Popped: the read belongs to this row only; a skip before any read tapes blanks.
+            *self._tape_map("_book_frame").pop(slug, ("", "")),
             self.run_id,
         ])
         _handle.flush()
+
+    def _ws_recent_bounces(self) -> list[float]:
+        """Recovered socket-close episode starts inside the rolling window. Prunes in place.
+
+        ⛔ Stamps are `time.monotonic()`, so there is no wall-clock skew to defend against, and
+        a stamp in the FUTURE (a corrupt history) is deliberately KEPT — it counts against the
+        budget, which is the halt side.
+        """
+        _now = time.monotonic()
+        self._ws_bounce_starts = [t for t in self._ws_bounce_starts
+                                  if _now - t <= WS_BOUNCE_WINDOW_S]
+        return self._ws_bounce_starts
+
+    def _skip_eligible(self, order: RestingOrder,
+                       listing_bodies: Mapping[str, Mapping[str, Any]]) -> bool:
+        """The conditional poll's skip test, minus the forced-full slot: conditional poll on, no
+        TTL read owed, PRESENT in this poll's listing with a parseable cum equal to what we have
+        booked. `poll_fills` skips on it when not forced; S0's `readback_audit` counts a forced
+        read of an order that passes it."""
+        if not self.conditional_poll or self._ttl_skip_forbidden(order):
+            return False
+        lbody = listing_bodies.get(order.order_id or "")
+        if lbody is None:
+            return False
+        lcum = _amount(lbody.get("cumQuantity"))
+        return lcum is not None and lcum == order.filled_qty
+
+    def _s0_count(self, cls: str, n: int) -> None:
+        """S0 TAPE-ONLY counter bump. Every charge site names its class; nothing is a residual."""
+        self._s0[cls] = self._s0.get(cls, 0) + n
+
+    def _s0_guard_counts(self, slug: str, charge: int) -> None:
+        """S0b TAPE-ONLY: which arm the client crossing guard took on this create, off the
+        `last_guard_book` entry it just wrote. `guard_rest_reads` = a REST guard read that
+        returned; `guard_rest_uncharged` = such a read on a create charged 1 (witness arm).
+        ⛔ NEVER RAISES: two call sites sit inside `_place`'s `try:` / `except`."""
+        try:
+            src = (getattr(self.client, "last_guard_book", {}).get(slug) or {}).get("src")
+            if src in ("rest_fresh", "ws_over_stale_rest"):
+                self._s0_count("guard_rest_reads", 1)
+                if charge == 1:
+                    self._s0_count("guard_rest_uncharged", 1)
+        except Exception as exc:
+            log.debug(f"_s0_guard_counts({slug}) skipped: {safe_exc(exc)}")
+
+    def _s0_fold(self, stats: CycleStats, *, clear: bool) -> None:
+        """Fold the S0 counters into the cycle row at the SAME point `_extra_requests` folds into
+        `stats.requests`, and clear them wherever it is reset — the closure depends on it."""
+        for k, v in self._s0.items():
+            stats.s0[k] = (max(stats.s0.get(k, 0), v) if k == "shadow300_max_extra_delay_s"
+                           else stats.s0.get(k, 0) + v)
+        if clear:
+            self._s0.clear()
+
+    def _s0_readback(self, order: RestingOrder, verdict: str, body: Mapping[str, Any],
+                     due: bool, listing_bodies: Mapping[str, Mapping[str, Any]]) -> bool:
+        """S0 classification of one `poll_fills` read-back. Every such read is DUE (forced by the
+        wave or the order's dephase age, or mandatory). Stamps `last_ok_read_mono` on an `ok`
+        read with a parseable cum — under `--audit-dephase` that stamp IS the next due time, so a
+        failed read leaves the order due (D1). Returns True for an AUDIT read."""
+        now = time.monotonic()
+        v = verdict if verdict in ("ok", "banned", "not_found") else "error"
+        self._s0_count(f"readback_{v}", 1)
+        usable = v == "ok" and _amount(body.get("cumQuantity")) is not None
+        if usable:
+            order.last_ok_read_mono = now
+        else:
+            self._s0_count("due_reads_failed", 1)
+            if (v == "not_found" and order.sent_mono is not None
+                    and now - order.sent_mono <= LAG_HORIZON_S):
+                self._s0_count("due_reads_failed_lag", 1)
+        # AUDIT: an order the conditional poll WOULD have skipped, read only because forced.
+        audit = due and self._skip_eligible(order, listing_bodies)
+        if audit:
+            self._s0_count("readback_audit", 1)
+        return audit
+
+    def _audit_due_at(self, order: RestingOrder, last: Optional[float],
+                      interval: float) -> Optional[float]:
+        """Monotonic instant an `interval`-s per-order audit next owes `order` a read: `last` +
+        interval, except the send SEED (`last == sent_mono`, no usable read since — D2) which is
+        due at `sent_mono + audit_phase × interval`, so a burst spreads and a read is only ever
+        EARLY. None = no seed (adopted, never sent here): due now."""
+        if last is None:
+            return None
+        if last == order.sent_mono and order.audit_phase is not None:
+            return last + order.audit_phase * interval
+        return last + interval
+
+    def _audit_shadow(self, order: RestingOrder, verdict: str, body: Mapping[str, Any], *,
+                      audit: bool, filled_before: Decimal, now: float,
+                      listing_body: Optional[Mapping[str, Any]]) -> None:
+        """`fill-audit interval 27→300s` SHADOW, LOG-ONLY: runs after `_book_fill` on every
+        `poll_fills` read and decides nothing. A non-audit read is mandatory under any interval,
+        so it only stamps the shadow's clock. An audit read the SHADOW_AUDIT_S policy would have
+        skipped writes one `skipped` row; a fill it found is followed up (`_shadow_followup_tick`)."""
+        try:
+            cum = _amount(body.get("cumQuantity")) if verdict == "ok" else None
+            rest_before = order.rest_cum
+            if cum is not None:
+                order.rest_cum = cum
+            due_at = self._audit_due_at(order, order.shadow_last_read_mono, SHADOW_AUDIT_S)
+            if not audit or due_at is None or now >= due_at:
+                if cum is not None:
+                    order.shadow_last_read_mono = now
+                return
+            found = max(_ZERO, cum - filled_before) if cum is not None else _ZERO
+            ws_booked = cum is not None and rest_before < cum <= order.ws_cum
+            lcum = _amount((listing_body or {}).get("cumQuantity"))
+            moved = lcum is None or lcum != filled_before
+            self._s0_count("shadow300_skipped_reads", 1)
+            cells: dict[str, Any] = {
+                "row_kind": "skipped", "live_read_verdict": verdict,
+                "live_cum_before": filled_before, "live_cum_after": "" if cum is None else cum,
+                "fill_discovered_by_this_read": int(found > _ZERO), "contracts_discovered": found,
+                "ws_already_booked": int(ws_booked), "listing_cum_moved": int(moved),
+                "counterfactual_age_s": f"{now - order.shadow_last_read_mono:.1f}",
+                "counterfactual_next_read_mono": f"{due_at:.3f}"}
+            if found > _ZERO:
+                # A late fill: its delay and blindness are PENDING until a later listing or WS frame
+                # shows the cum, or the counterfactual read comes (`_shadow_followup_tick`).
+                self._s0_count("shadow300_late_fills", 1)
+                self._s0_count("shadow300_late_contracts", found)
+                self._shadow_followups[(str(order.order_id), cum)] = {
+                    "order": order, "found": found, "t0": now, "due": due_at,
+                    "listing": None, "ws": None}
+            else:
+                cells["blind_invisible"] = 0
+            self._write_audit_shadow(order, cells)
+        except Exception as exc:     # LOG-ONLY: never aborts the poll
+            self._shadow_fault(exc)
+
+    def _shadow_ws_seen(self, oid: str, cum: Optional[Decimal]) -> None:
+        """A WS body for `oid` reached a pending late fill's cum: WS would have caught it now."""
+        try:
+            if cum is None:
+                return
+            for (f_oid, f_cum), fu in self._shadow_followups.items():
+                if f_oid == oid and fu["ws"] is None and cum >= f_cum:
+                    fu["ws"] = time.monotonic()
+        except Exception as exc:     # LOG-ONLY: never aborts the poll
+            self._shadow_fault(exc)
+
+    def _shadow_followup_tick(self, listing_bodies: Mapping[str, Mapping[str, Any]],
+                              now: float) -> None:
+        """Resolve pending late fills on a later successful listing: caught by the LISTING (cum
+        ≥ the fill's cum, or the order ABSENT — absence forces a read under any interval), by
+        WS, or by the counterfactual read, whichever first. Appends one `late_fill_resolved`
+        row. Each follow-up lives ≤ SHADOW_AUDIT_S (its counterfactual read resolves it)."""
+        try:
+            for key, fu in list(self._shadow_followups.items()):
+                oid, cum = key
+                if fu["listing"] is None:
+                    lb = listing_bodies.get(oid)
+                    lc = None if lb is None else _amount(lb.get("cumQuantity"))
+                    if lb is None or (lc is not None and lc >= cum):
+                        fu["listing"] = now
+                caught = [t for t in (fu["listing"], fu["ws"]) if t is not None and t <= fu["due"]]
+                if not caught and now < fu["due"]:
+                    continue
+                del self._shadow_followups[key]
+                delay = min([t - fu["t0"] for t in caught] + [fu["due"] - fu["t0"]])
+                self._s0["shadow300_max_extra_delay_s"] = max(
+                    self._s0.get("shadow300_max_extra_delay_s", 0), delay)
+                self._s0_count("shadow300_blind_invisible", int(not caught))
+                self._write_audit_shadow(fu["order"], {
+                    "row_kind": "late_fill_resolved", "live_cum_after": cum,
+                    "fill_discovered_by_this_read": 1, "contracts_discovered": fu["found"],
+                    "counterfactual_next_read_mono": f"{fu['due']:.3f}",
+                    "listing_caught_after_s": ("" if fu["listing"] is None
+                                               else f"{fu['listing'] - fu['t0']:.1f}"),
+                    "ws_caught_after_s": "" if fu["ws"] is None else f"{fu['ws'] - fu['t0']:.1f}",
+                    "extra_delay_s": f"{delay:.1f}", "blind_invisible": int(not caught)})
+        except Exception as exc:     # LOG-ONLY: never aborts the poll
+            self._shadow_fault(exc)
+
+    def _write_audit_shadow(self, order: RestingOrder, cells: Mapping[str, Any]) -> None:
+        """One `_AUDIT_SHADOW_HDR` row: `cells` plus the order and cap-state columns. Never raises."""
+        try:
+            inv = self.inventory.get(order.slug, _ZERO)
+            cap = self.caps.get(order.slug)
+            size, cf = self.sizes.get(order.slug), self.cap_fills_by_slug.get(order.slug)
+            row = {**cells, "ts": f"{time.time():.3f}", "run_id": self.run_id,
+                   "cycle": self.cycle_index,
+                   "audit_mode": "dephase_27s" if self.audit_dephase else "wave",
+                   "slug": order.slug, "side": order.side, "order_id": order.order_id,
+                   "inventory_after": inv,
+                   "at_cap": "" if cap is None else int(inv.copy_abs() >= cap),
+                   "reach": "" if size is None or cf is None else size * (cf + 1),
+                   "gross_exposure": self.gross_exposure}
+            _h, writer = self._writer(self._audit_shadow_path, _AUDIT_SHADOW_HDR,
+                                      rotate_tag="audsh1")
+            writer.writerow([row.get(h, "") for h in _AUDIT_SHADOW_HDR])
+            _h.flush()
+        except Exception as exc:             # instrumentation never raises into the poll
+            self._shadow_fault(exc)
+
+    def _shadow_fault(self, exc: Exception) -> None:
+        """One WARNING per cycle for a failing 300 s shadow; the poll carries on."""
+        if getattr(self, "_shadow_warned_cycle", None) != self.cycle_index:
+            self._shadow_warned_cycle = self.cycle_index
+            log.warning(f"audit shadow (LOG-ONLY) failed: {safe_exc(exc)}")
+
+    def _s0_row(self, stats: CycleStats) -> list[Any]:
+        """The S0 cells, in `_S0_COLS` order. `s0_closure_gap` = requests − Σ `_S0_CLOSURE`
+        (incl. the COUNTED `other_requests`); non-zero = a charge site with no class.
+        `audit_max_age_s` is blank when no resting order was sent by this process with an id;
+        an id-carrying order with no `sent_mono` (adopted) counts in `audit_age_unknown`."""
+        c = stats.s0
+        _ided = [o for o in self.resting.values() if o.order_id is not None]
+        _ages = [time.monotonic() - o.last_ok_read_mono for o in _ided
+                 if o.sent_mono is not None and o.last_ok_read_mono is not None]
+        _dropped = ""
+        if self.order_feed is not None:
+            _cur = int(getattr(self.order_feed, "dropped", 0))
+            _dropped = str(_cur - self._s0_feed_dropped_prev)
+            self._s0_feed_dropped_prev = _cur
+        derived = {
+            "audit_max_age_s": f"{max(_ages):.1f}" if _ages else "",
+            "feed_dropped": _dropped,
+            "audit_age_unknown": sum(1 for o in _ided if o.sent_mono is None),
+            "s0_closure_gap": stats.requests - sum(c.get(k, 0) for k in _S0_CLOSURE),
+            "audit_mode": "dephase_27s" if self.audit_dephase else "wave",
+            "shadow300_max_extra_delay_s": f"{c.get('shadow300_max_extra_delay_s', 0):.1f}",
+        }
+        if self._bs is None:
+            derived.update(dict.fromkeys(_BS_COLS, ""))
+        return [derived[k] if k in derived else c.get(k, 0)
+                for k in (*_S0_COLS, *_AUDIT_COLS, *_S0B_COLS, *_BS_COLS)]
 
     def _write_cycle(self, stats: CycleStats) -> None:
         # ⚠️ `rotate_tag` names this tape's LAST schema change; an old-header file freezes to
         # rotated/poly_live_mm_cycles.pre-<tag>.csv on the next start.
         if self._ws_down_since is not None:
             stats.ws_down_s = max(0.0, time.time() - max(self._ws_down_since, stats.started_ts))
-        _handle, writer = self._writer(self._cycle_path, _CYCLE_HDR, rotate_tag="epoch")
+        _handle, writer = self._writer(self._cycle_path, _CYCLE_HDR, rotate_tag="bsmooth")
         writer.writerow([
             f"{stats.started_ts:.3f}", stats.cycle, f"{stats.wall_s:.3f}", stats.requests,
             f"{stats.req_per_s:.2f}", stats.markets_total, stats.markets_quoted,
@@ -11253,15 +12345,88 @@ class PolyMaker:
             stats.ws_stale_rereads, stats.ws_capped, stats.ws_outage,
             stats.ws_reverifies, stats.ws_reverify_stale_cache,
             f"{stats.ws_down_s:.1f}" if stats.ws_down_s else "0",
+            self._ws_episode_kind or "",
+            len(self._ws_recent_bounces()),
             stats.halt_reason or "",
             # Derived here rather than carried on CycleStats, so the halt/teardown paths that
             # write a cycle row without running a full quote pass report it too.
             sum(1 for _s in self.slugs if _s in self.adverse_latched),
+            *self._s0_row(stats),
             self.orphans_seen, self.orphans_cancelled, self.orphans_reported,
             self.slate_epoch, f"{self.requote_s:g}",
             self.run_id,
         ])
         _handle.flush()
+
+    def _write_order_event(self, event: str, slug: str, side: str, order_id: Optional[str],
+                           price: Decimal, size: int | Decimal, *,
+                           venue_ts: Optional[float] = None,
+                           cum: Optional[Decimal] = None,
+                           ts: Optional[float] = None,
+                           intent_id: Optional[str] = None,
+                           sent_ts: Optional[float] = None,
+                           cert_ref: Optional[str] = None) -> None:
+        """One row on the ORDER EVENT tape. Called only once the venue has answered.
+
+        ⛔ NEVER RAISES — the `_cancel` call sits between the cancel ack and the read-back/park, so
+        a raise there would skip the reconcile and could lose a fill. On a write failure (disk
+        full) it logs one ERROR per event and retries (open or write) on the next event.
+        ⛔ REWARD-OWN-SHARE: the first failure durably latches `order_event_tape_incomplete` — the run's tape is
+        no longer complete evidence, whatever later writes land."""
+        try:
+            _handle, writer = self._writer(self._orders_path, _ORDERS_HDR, rotate_tag="b2")
+            writer.writerow([
+                f"{time.time() if ts is None else ts:.3f}",
+                "" if venue_ts is None else f"{venue_ts:.6f}",
+                slug, side, order_id or "", event, str(price), str(size),
+                "" if cum is None else str(cum), self.run_id,
+                intent_id or "", "" if sent_ts is None else f"{sent_ts:.3f}", cert_ref or "",
+            ])
+            _handle.flush()
+        except Exception as exc:                      # defensive
+            log.error(f"order-event tape write failed ({exc!r}) — {event} {slug} {side} "
+                      f"{order_id or ''} is not on the orders tape")
+            if not self._order_tape_incomplete:
+                self._order_tape_incomplete = True
+                _st = self.state
+                if _st is not None:
+                    self._durable_write("order_event_tape",
+                                        lambda: _st.latch_order_event_tape_incomplete())
+
+    def _note_unknown_send(self, intent_id: str, slug: str, side: str, price: Decimal,
+                           count: Any, sent_ts: Optional[float]) -> None:
+        """REWARD-OWN-SHARE: one UNKNOWN-outcome send — remembered for certified closure, counted durably, taped
+        at the send instant. The durable intent is left exactly as the caller left it."""
+        self._unknown_intents[intent_id] = (slug, side, price, count)
+        if self.state is not None and self.real:
+            _st = self.state
+            self._durable_write(intent_id, lambda: _st.note_unknown_send())
+        self._write_order_event("send_unknown", slug, side, None, price, count,
+                                ts=sent_ts, intent_id=intent_id, sent_ts=sent_ts)
+
+    def b2_witness(self) -> dict:
+        """The run's completeness witness, for the teardown certification row. The count is the
+        in-memory twin of the durable `unknown_sends` (every increment adds one intent)."""
+        return {"unknown_sends": len(self._unknown_intents),
+                "order_event_tape_incomplete": self._order_tape_incomplete}
+
+    def emit_send_resolved(self, cert: Optional[dict]) -> int:
+        """REWARD-OWN-SHARE certified closure: one `send_resolved` row (outcome not_resting) per unknown send
+        of this run, ONLY when the teardown sweep verified clean (`_swept_clean`) AND `cert` is
+        this run's DURABLY-READ certification row with `certified: true`. The caller passes `teardown_cert.newest_for(run_id)` read back from
+        the file after the write, so a failed or missing certification emits nothing. Returns
+        the rows attempted. Log-only; never raises."""
+        # ⛔ AND the teardown sweep verified no order resting: certification reads POSITIONS
+        # only, so an unfilled unknown send can rest under a certified run.
+        if not self._swept_clean:
+            return 0
+        if not cert or cert.get("certified") is not True or cert.get("run_id") != self.run_id:
+            return 0
+        _ref = f"{cert.get('run_id')}|{cert.get('lane')}|{cert.get('ts')}"
+        for iid, (slug, side, price, count) in list(self._unknown_intents.items()):
+            self._write_order_event("send_resolved", slug, side, iid, price, count,
+                                    intent_id=iid, cert_ref=_ref)
+        return len(self._unknown_intents)
 
     def _write_fill(self, fill: Fill) -> None:
         # ⚠️ `rotate_tag` must name the tape's LAST schema change: a stale tag files two schema
@@ -11343,7 +12508,7 @@ class PolyMaker:
             # counters when available; inventory, sizes and guards below are the current state.
             previous = getattr(self.heartbeat, "_last_fields", {}) if slate_applied else {}
             self.heartbeat.beat(
-                # ⛔ WHICH RUN IS BEATING [I-OPS-1]. opswatch suppresses the resting-order alarm
+                # ⛔ WHICH RUN IS BEATING. opswatch suppresses the resting-order alarm
                 # for a run that is still alive, and without this field it could only identify a
                 # run by PID against a heartbeat FILE that every lane of a mode shares — so a live
                 # lane's own quotes paged as strays.
@@ -11351,6 +12516,21 @@ class PolyMaker:
                 markets_quoted=previous.get("markets_quoted", stats.markets_quoted),
                 markets_total=previous.get("markets_total", stats.markets_total),
                 inventory={k: str(v) for k, v in self.inventory.items() if v != _ZERO},
+                # ⛔ THE VENUE'S OWN ANSWER RIDES TOO, beside the belief [operator_roll]. The
+                # supervisor proves a successor's carry reach WITHOUT a venue read of its own,
+                # and the off-slate carry rule it has to satisfy is `belief == venue` — which no
+                # reader outside this process can evaluate from the belief alone. `_ts` so a
+                # stale refresh is visible as stale rather than read as current truth.
+                venue_inventory={k: str(v) for k, v in self.venue_inventory.items()
+                                 if v != _ZERO},
+                venue_inventory_ts=self.venue_inventory_ts,
+                # ⛔ AND THE UNPARSEABLE ROWS RIDE WITH IT. `venue_stale_rows` IS PART OF "the venue answered" — this file
+                # already says so at `_teardown_flatten`, which refuses to trade such a row. The
+                # map above drops them by construction AND filters `!= 0`, so venue-confirmed-flat
+                # and venue-never-answered leave here as the same wire shape. Shipping the set
+                # is what lets a reader tell CANNOT-VERIFY from confirmed-zero, which is this
+                # repo's oldest position invariant.
+                venue_stale_rows=sorted(self.venue_stale_rows),
                 gross_exposure=str(self.gross_exposure),
                 resting=len(self.resting),
                 cycle=previous.get("cycle", stats.cycle),
@@ -11364,7 +12544,7 @@ class PolyMaker:
                 # beat: without these two it cannot tell a seat that grew from one that did not.
                 sizes=dict(self.sizes),
                 guard_thresholds=dict(self._guard_thresholds),
-                # cum_regressions rides too [r3]: "a fill read lied" is the more alarming of
+                # cum_regressions rides too: "a fill read lied" is the more alarming of
                 # the two counters and must not die with a SIGKILLed process.
                 cum_regressions=self.cum_regressions,
                 # Through-zero re-basings on RECOVERED fills: the loss cap's known interim
@@ -11375,7 +12555,7 @@ class PolyMaker:
                 # applied-vs-refused (a voided file and an already-current file both write no
                 # receipt row), so without this the only source is the maker's LOG.
                 **self._hot_ack,
-                # ⛔ THE hot_slate ACK [continuous maker P1]. A reseater WAITS on `slate_hash`
+                # ⛔ THE hot_slate ACK. A reseater WAITS on `slate_hash`
                 # before it journals the reseat: without it a voided file and an applied one look
                 # identical from outside, and the next diff would be computed against a slate the
                 # maker never adopted. `slate_epoch` is what the tapes are keyed on.

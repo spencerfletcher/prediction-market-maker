@@ -18,7 +18,9 @@ the repo's real `logs/`, and `tests/_logs_write_guard.py` blocks that write — 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
+import multiprocessing as mp
 import os
 
 import pytest
@@ -49,6 +51,20 @@ class _Boom(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.body = body
+
+
+class _FailingRequestSDK:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    async def _request(self, *_args, **_kwargs):
+        raise self.exc
+
+
+def _arm_process(path: str, source: str, now: float, ready, done) -> None:
+    ready.set()
+    venue_backoff.arm(BAN, f"{source} 1015", path=path, now=now, source=source)
+    done.set()
 
 
 # ── the latch: write / read / expiry / extension ─────────────────────────────────────────────
@@ -166,8 +182,9 @@ def test_cf_1015_in_the_body_is_a_ban_whatever_the_status():
     assert venue_backoff.classify(exc) is BAN
 
 
-def test_http_429_is_a_ban_and_5xx_is_degraded():
-    assert venue_backoff.classify(_Boom("slow down", status_code=429)) is BAN
+def test_bare_429_is_no_latch_a_cf_429_is_a_ban_and_5xx_is_degraded():
+    assert venue_backoff.classify(_Boom("slow down", status_code=429)) is None
+    assert venue_backoff.classify(_Boom("Access denied | used Cloudflare", status_code=429)) is BAN
     assert venue_backoff.classify(_Boom("bad gateway", status_code=502)) is DEGRADED
     assert venue_backoff.classify(_Boom("boom", status_code=500)) is DEGRADED
 
@@ -322,13 +339,116 @@ class _CountingSDK:
         return _CountingSDK._Markets(self)
 
 
-def _client(*, obey: bool, sdk, latch_path: str, monkeypatch) -> PolyUSClient:
+def _client(*, obey: bool, sdk, latch_path: str, monkeypatch,
+            source_ip: str = "") -> PolyUSClient:
     monkeypatch.setattr(venue_backoff, "LATCH_PATH", latch_path)
     c = PolyUSClient.__new__(PolyUSClient)
     c._dry_run = True
     c._obey_venue_backoff = obey
+    c._source_ip = source_ip
     c._sdk = sdk
     return c
+
+
+def test_route_ban_blocks_only_its_source_and_legacy_ban_blocks_all(latch):
+    venue_backoff.arm(BAN, "collector 1015", path=latch, now=1000.0,
+                      source="203.0.113.19")
+    assert venue_backoff.read_latch(latch, now=1001.0)["kind"] == BAN
+    venue_backoff.raise_if_active(latch, now=1001.0, source="default")
+    with pytest.raises(VenueBackoff):
+        venue_backoff.raise_if_active(latch, now=1001.0, source="203.0.113.19")
+
+    venue_backoff.clear(latch)
+    with open(latch, "w") as fh:
+        json.dump({"kind": BAN, "until": 2000.0, "reason": "legacy 1015"}, fh)
+    venue_backoff._memo = (None, None)
+    with pytest.raises(VenueBackoff):
+        venue_backoff.raise_if_active(latch, now=1001.0, source="default")
+    with pytest.raises(VenueBackoff):
+        venue_backoff.raise_if_active(latch, now=1001.0, source="203.0.113.19")
+
+
+def test_global_degraded_blocks_default_and_bound_sources(latch):
+    venue_backoff.arm(DEGRADED, "five 5xx", path=latch, now=1000.0,
+                      source="203.0.113.19")
+    with pytest.raises(VenueBackoff):
+        venue_backoff.raise_if_active(latch, now=1001.0, source="default")
+    with pytest.raises(VenueBackoff):
+        venue_backoff.raise_if_active(latch, now=1001.0, source="203.0.113.19")
+
+
+def test_concurrent_route_writers_preserve_both_routes_and_max_until(latch):
+    first = venue_backoff.arm(BAN, "default 1015", path=latch, now=2000.0,
+                              source="default")
+    lock_fd = os.open(f"{latch}.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    ctx = mp.get_context("fork")
+    ready = [ctx.Event(), ctx.Event()]
+    done = [ctx.Event(), ctx.Event()]
+    procs = [
+        ctx.Process(target=_arm_process,
+                    args=(latch, source, 2100.0, ready[i], done[i]))
+        for i, source in enumerate(("default", "203.0.113.19"))
+    ]
+    try:
+        for proc in procs:
+            proc.start()
+        assert all(event.wait(1.0) for event in ready)
+        assert not any(event.is_set() for event in done), "writers bypassed the held sidecar lock"
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    for proc in procs:
+        proc.join(2.0)
+        assert proc.exitcode == 0
+
+    venue_backoff._memo = (None, None)
+    doc = json.loads(open(latch).read())
+    assert set(doc["routes"]) == {"default", "203.0.113.19"}
+    assert doc["routes"]["default"]["until"] == max(
+        first["until"], 2100.0 + 2 * venue_backoff.BAN_S)
+
+
+def test_lock_timeout_refuses_without_overwriting_latch(latch, monkeypatch):
+    venue_backoff.arm(BAN, "default 1015", path=latch, now=2000.0, source="default")
+    before = open(latch, "rb").read()
+    lock_fd = os.open(f"{latch}.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    monkeypatch.setattr(venue_backoff, "_LOCK_TIMEOUT_S", 0.0)
+    try:
+        with pytest.raises(venue_backoff.BackoffWriteRefused, match="write refused"):
+            venue_backoff.arm(BAN, "collector 1015", path=latch, now=2100.0,
+                              source="203.0.113.19")
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    assert open(latch, "rb").read() == before
+
+
+def test_arm_under_lock_ignores_a_same_key_stale_memo(latch):
+    """A same-size replace inside one mtime tick keeps the memo key; the locked arm must still
+    see the other writer's route. ⛔ MUTANT: drop the memo reset in `_arm_locked` → RED."""
+    venue_backoff.arm(BAN, "default 1015", path=latch, now=1000.0, source="default")
+    stale = json.loads(open(latch).read())
+    venue_backoff.arm(BAN, "collector 1015", path=latch, now=1000.0, source="203.0.113.19")
+    st = os.stat(latch)
+    venue_backoff._memo = ((latch, st.st_mtime_ns, st.st_size), stale)   # the tick collision
+    venue_backoff.arm(BAN, "default again", path=latch, now=1001.0, source="default")
+    assert set(json.loads(open(latch).read())["routes"]) == {"default", "203.0.113.19"}
+
+
+def test_client_obeys_global_and_own_route_without_inheriting_default_ban(latch, monkeypatch):
+    venue_backoff.arm(BAN, "default 1015", path=latch, now=None, source="default")
+    bound_sdk = _CountingSDK()
+    bound = _client(obey=True, sdk=bound_sdk, latch_path=latch, monkeypatch=monkeypatch,
+                    source_ip="203.0.113.19")
+    assert asyncio.run(bound._fetch_book("bound", fresh=True)) == {"marketData": {}}
+    assert bound_sdk.calls == 1
+
+    venue_backoff.arm(BAN, "collector 1015", path=latch, now=None, source="203.0.113.19")
+    with pytest.raises(VenueBackoff):
+        asyncio.run(bound._fetch_book("bound", fresh=True))
+    assert bound_sdk.calls == 1
 
 
 def test_producer_client_in_a_ban_window_spends_zero_venue_calls(latch, monkeypatch):
@@ -369,17 +489,6 @@ def test_get_fill_quote_propagates_the_hold_rather_than_failing_to_none(latch, m
     assert sdk.calls == 0
 
 
-def test_get_book_and_get_book_depth_are_suppressed_for_a_producer(latch, monkeypatch):
-    venue_backoff.arm(BAN, "1015", path=latch, now=None)
-    sdk = _ExplodingSDK()
-    c = _client(obey=True, sdk=sdk, latch_path=latch, monkeypatch=monkeypatch)
-    with pytest.raises(VenueBackoff):
-        asyncio.run(c.get_book("some-slug"))
-    with pytest.raises(VenueBackoff):
-        asyncio.run(c.get_book_depth("some-slug"))
-    assert sdk.calls == 0
-
-
 def test_an_expired_latch_lets_a_producer_read_again(latch, monkeypatch):
     """Self-healing: nothing restarts the producer, and nothing clears the latch."""
     venue_backoff.arm(BAN, "1015", path=latch, now=1000.0)
@@ -393,3 +502,28 @@ def test_an_expired_latch_lets_a_producer_read_again(latch, monkeypatch):
     c = _client(obey=True, sdk=sdk, latch_path=latch, monkeypatch=monkeypatch)
     assert asyncio.run(c._fetch_book("s", fresh=True)) == {"marketData": {}}
     assert sdk.calls == 1
+
+
+def test_a_far_future_until_is_clamped_to_written_at_plus_MAX_S_on_read(tmp_path):
+    """Review C3: a bogus/hand-edited `until` a year out must lapse like any legitimate hold."""
+    path = str(tmp_path / "venue_backoff.json")
+    written = 1_000_000.0
+    with open(path, "w") as fh:
+        json.dump({"schema": 2, "global": None, "routes": {"203.0.113.19": {
+            "kind": BAN, "until": written + 365 * 86400.0, "since": written,
+            "written_at": written, "reason": "hand edit"}}}, fh)
+    assert venue_backoff.read_route_latch("203.0.113.19", path,
+                                          now=written + venue_backoff.MAX_S - 1) is not None
+    assert venue_backoff.read_route_latch("203.0.113.19", path,
+                                          now=written + venue_backoff.MAX_S + 1) is None
+
+
+def test_a_short_hold_on_a_longer_latch_keeps_its_escalation_history(tmp_path):
+    path = str(tmp_path / "venue_backoff.json")
+    t0 = 1_000_000.0
+    venue_backoff.arm(BAN, "first", path=path, now=t0, source="203.0.113.19")
+    long = venue_backoff.arm(BAN, "repeat", path=path, now=t0 + 10, source="203.0.113.19")
+    venue_backoff.arm(BAN, "lone hit", path=path, now=t0 + 20, source="203.0.113.19", hold_s=30)
+    after = venue_backoff.read_route_latch("203.0.113.19", path, now=t0 + 20)
+    for key in ("until", "duration_s", "extends", "since"):
+        assert after[key] == long[key], key

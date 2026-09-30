@@ -178,7 +178,11 @@ def replay_run_fills(run_id: str, slug: str, believed_qty: Decimal,
     # contract is (None, reason), never an exception into the carve loop.
     try:
         started = float(mine_row.get("started_ts") or 0)
-        stamps = [float(r.get("started_ts") or 0) for r in man_rows]
+        # The window ends at the next row on THIS lane; an unreadable lane still bounds (it may
+        # be ours), which fails closed.
+        lane = _argv_lane(mine_row.get("argv") or "")
+        stamps = [float(r.get("started_ts") or 0) for r in man_rows
+                  if lane is None or _argv_lane(r.get("argv") or "") in (lane, None)]
     except (TypeError, ValueError):
         return FillReplay(None, "manifest started_ts unparseable — the replay window cannot be "
                                 "bounded", None)
@@ -282,8 +286,104 @@ def resolve_basis_run(slug: str, believed_qty: Decimal, *,
                  f"fill ran under {run}")
 
 
+def _argv_lane(raw: str) -> str | None:
+    """The `--lane` a manifest row's recorded argv launched with; argparse's `main` default
+    when absent; None when the argv cannot be read."""
+    import json
+
+    from bot.core.maker_state import DEFAULT_LANE
+
+    try:
+        argv = json.loads(raw or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(argv, list):
+        return None
+    for i, tok in enumerate(argv):
+        tok = str(tok)
+        if tok == "--lane":
+            return str(argv[i + 1]) if i + 1 < len(argv) else None
+        if tok.startswith("--lane="):
+            return tok.split("=", 1)[1]
+    return DEFAULT_LANE
+
+
+def _folded_fills(paths: list[str], fold: dict | None) -> list[dict]:
+    """`load_all_fills`, memoized in the CALLER's dict for one resolution pass, keyed by each
+    path's (mtime, size) so a tape that moved is re-read. The caller owns the lifetime."""
+    import os
+
+    from bot.core import fill_replay
+
+    key = tuple((p, (os.stat(p).st_mtime_ns, os.stat(p).st_size) if os.path.exists(p) else None)
+                for p in paths)
+    if fold is not None and key in fold:
+        return fold[key]
+    rows = fill_replay.load_all_fills(paths)
+    if fold is not None:
+        fold.clear()
+        fold[key] = rows
+    return rows
+
+
+def _seat_run_before_rowless(state: Any, slug: str, *, lane: str | None,
+                             manifest_path: str | None, fills_paths: list[str] | None,
+                             fold: dict | None = None) -> tuple[str | None, str]:
+    """A SEAT carry whose record run has NO real-money manifest row → the latest earlier
+    manifest run that seated `slug`, or (None, why). (None, "") = the record run has a row.
+
+    ⛔ A ROWLESS REAL RUN is one that opened its record and stopped before the manifest write —
+    before any order [incident 2026-09-29, <run-id>: no-tick refusal after `begin_run`]. Its
+    seat carries hold the basis the previous seating run left, so that run's replay (anchored
+    on its own recorded carry) is the answer. ⛔ FAILS CLOSED on ANY fill on `slug` at/after
+    that run's start under another run id (a rowless run that traded, a sibling lane): the
+    single-run replay could not see it. `replay_run_fills`' `end_inv` guard still applies.
+    ⛔ LANE-SCOPED off each row's recorded argv: a newer run on ANOTHER lane that seated the same
+    slug is skipped; a seating row whose lane cannot be read REFUSES (it may be ours).
+    """
+    import json
+
+    from bot.core import fill_replay
+
+    if not lane:
+        return None, f"run {state.run_id} has no manifest row and the record's lane is unknown"
+    rows = fill_replay.real_manifest_rows(manifest_path)
+    if any(str(r.get("run_id") or "") == state.run_id for r in rows):
+        return None, ""
+    before = float(getattr(state, "started_ts", 0) or 0)
+    pick: dict | None = None
+    for row in reversed(rows):
+        try:
+            started = float(row.get("started_ts") or 0)
+            seated = json.loads(row.get("slugs") or "[]")
+        except (TypeError, ValueError):
+            continue
+        if (not before or started < before) and isinstance(seated, list) and slug in seated:
+            row_lane = _argv_lane(row.get("argv") or "")
+            if row_lane is None:
+                return None, (f"run {state.run_id} has no manifest row and seating run "
+                              f"{row.get('run_id')}'s lane cannot be read from its argv")
+            if row_lane == lane:
+                pick = row
+                break
+    if pick is None:
+        return None, f"run {state.run_id} has no manifest row and no earlier run seated {slug}"
+    run, since = str(pick.get("run_id") or ""), float(pick.get("started_ts") or 0)
+    paths = fills_paths or fill_replay.tape_paths(fill_replay.DEFAULT_FILLS)
+    other = [r for r in _folded_fills(paths, fold)
+             if str(r.get("slug") or "") == slug and str(r.get("run_id") or "") != run
+             and (dec_or_none(r.get("ts")) is None or float(dec_or_none(r.get("ts"))) >= since)]
+    if other:
+        return None, (f"run {state.run_id} has no manifest row and {len(other)} fill(s) on "
+                      f"{slug} since {run} ran under another run")
+    return run, (f"run {state.run_id} has no manifest row; basis run {run}, the last manifest "
+                 f"run that seated it")
+
+
 def carried_basis_run(state: Any, slug: str, believed_qty: Decimal, *,
-                      fills_paths: list[str] | None = None) -> tuple[str, str]:
+                      fills_paths: list[str] | None = None,
+                      manifest_path: str | None = None, lane: str | None = None,
+                      fold: dict | None = None) -> tuple[str, str]:
     """(the run id whose fills to replay for `slug`, why) — THE ONE EXPRESSION.
 
     ⛔ `state.run_id` IS THE WRONG ANSWER FOR A CARRIED BOOK and it is what a probe evening
@@ -296,13 +396,19 @@ def carried_basis_run(state: Any, slug: str, believed_qty: Decimal, *,
     the book changes nothing about which run holds its fills.
 
     Order: the record's own `carried_basis_run` → the tape resolution for a pre-fix record →
-    `state.run_id` for a book that was never carried (this run traded it itself).
+    `state.run_id` for a book that was never carried (this run traded it itself) — or, when
+    that run has no manifest row, `_seat_run_before_rowless`.
     """
     run = (getattr(state, "carried_basis_run", None) or {}).get(slug)
     if run:
         return str(run), f"basis run {run} from the durable record"
     if slug not in (getattr(state, "carried_off_slate", None) or {}):
-        return state.run_id, "this run's own fills"
+        got, why = _seat_run_before_rowless(state, slug, lane=lane, manifest_path=manifest_path,
+                                            fills_paths=fills_paths, fold=fold)
+        if got:
+            return got, why
+        # Unresolved: today's answer, whose replay refuses "no real-money manifest row".
+        return state.run_id, "this run's own fills" + (f" ({why})" if why else "")
     got, why = resolve_basis_run(slug, believed_qty, fills_paths=fills_paths)
     if got is None:
         # ⛔ Fail into the EXISTING refusal, never into `state.run_id`: a pre-fix carried book
@@ -411,9 +517,9 @@ def price_close(slug: str, believed_qty: Decimal, basis: Decimal,
     """Price a netted-to-zero close: `qty·(exit_avg − basis)`, or None + why not.
 
     ⛔ THE NET-TO-ZERO CHECK IS THE WHOLE GATE. `belief + Σ signed_qty == 0` (exactly, in
-    Decimal) is what says these activities ARE this belief's close and not a partial, a
-    re-open, or another run's traffic on the same slug. A partial nets to something else and
-    PARKS — booking it would fold a realized number against a basis for a position that is
+    Decimal) is what says these activities ARE this belief's close and not a partial or a
+    re-open. Trades after the first exact zero are another run's traffic and never enter the
+    exit. A partial nets to something else and PARKS — booking it would fold a realized number against a basis for a position that is
     still open.
 
     ⛔ SIGN-SYMMETRIC, and the SAME sign as `poly_teardown_row.price_realized`: profit is
@@ -423,19 +529,28 @@ def price_close(slug: str, believed_qty: Decimal, basis: Decimal,
     `long_value` replaced by the price the operator actually got.
     """
     exits: list[tuple[Decimal, Decimal]] = []
-    for t in txns:
+    closed = _ZERO
+    # ⛔ OLDEST-FIRST PREFIX TO EXACT ZERO: the close ends at the first trade that nets the belief
+    # to exactly zero (an overshoot walks on to its net zero); a later run's round trip on the
+    # same slug is that run's money, never this row's exit. The walk pages NEWEST-first, so a
+    # same-second tie orders by reversed input index.
+    ordered = [t for _i, t in sorted(enumerate(txns), key=lambda it: (
+        float(getattr(it[1], "ts", 0.0) or 0.0), -it[0]))]
+    for t in ordered:
         parsed = signed_yes(t)
         if parsed is None:
             return None, f"activity {getattr(t, 'txn_id', '?')} is unparseable"
         signed, price = parsed
         exits.append((-signed, price))          # the quantity REMOVED from the belief
-    closed = sum((q for q, _ in exits), _ZERO)
+        closed -= signed
+        if closed == believed_qty:
+            break
     if closed != believed_qty:
         return None, (f"{len(exits)} activity(ies) close {closed} against a belief of "
                       f"{believed_qty} — not a complete close")
     exit_avg = sum((q * p for q, p in exits), _ZERO) / believed_qty
     amount = believed_qty * (exit_avg - basis)
-    oldest = min(txns, key=lambda t: float(getattr(t, "ts", 0.0) or 0.0))
+    oldest = ordered[0]
     raw_id = str(getattr(oldest, "txn_id", "") or "").split(":")[-1]
     if not raw_id:
         return None, "the oldest activity carries no venue id — nothing to deduplicate on"
@@ -473,7 +588,7 @@ def fold_hand_close(store: Any, hc: HandClose, *, run_id: str = "",
         event_id=hc.event_id, slug=hc.slug, qty=hc.qty, basis=hc.basis,
         exit_avg=hc.exit_avg, amount=hc.amount,
         note=f"venue_close run_id={run_id} n_acts={hc.n_acts}")
-    store.clear_closed_unpriced(hc.slug)
+    store.clear_closed_unpriced(hc.slug, run_id=run_id)
     return did
 
 

@@ -1,34 +1,47 @@
 # Architecture
 
-A technical map of the maker engines. For *why* each rail exists — the failure classes behind
+A technical map of the maker engine. For *why* each rail exists — the failure classes behind
 them — see [`CASE_STUDY.md`](CASE_STUDY.md). Claim tags are defined in [`README.md`](README.md):
 **[IMPLEMENTED]**, **[TESTED]**, **[OBSERVED]**.
 
-## Two programs, one shared core
+## One program, a shared core, a Kalshi venue layer
 
 ```
 bot/
-  poly_us/    the reference maker: quoting loop, inventory, caps, teardown,
+  poly_us/    maker.py        the async engine: quoting cycle, feed ladder,
+                              teardown, recovery seams
+              accounting.py   exact fill accounting, marks, maker-rebate arithmetic
+              quote_policy.py quote prices, sizing, cap and side policy
+              maker_schema.py tape schemas, records, default tape paths
               WS book feed, private order feed, side semantics, venue client
-  kalshi/     the older maker, now on exact Decimal: L2 book maintenance
-              from deltas and a queue-attribution tracker
+  kalshi/     venue client, exact-Decimal L2 book feed from deltas, fees, scanner
   core/       money, durable writes, per-lane crash state, venue budget,
-              venue backoff, teardown certification, run manifest,
-              alert delivery records, feed health, config, logging, redaction
-scripts/      the Kalshi arming shim, an operator cancel tool (the Polymarket US
-              launch shim and the post-exit reconcile tool are withheld)
+              venue backoff, repo-anchored tape paths, request tape,
+              teardown certification, run manifest, alert delivery records,
+              feed health, config, logging, redaction
+scripts/      an operator cancel tool (the Polymarket US launch shim and the
+              post-exit reconcile tool are withheld)
 tests/        pure, mocked, no network
 ```
 
-**They are separate programs on purpose.** The venues differ in order semantics (an ask on one is
-a short buy priced in the long side's space, not at its complement), in fee sign (a maker credit
-on one, a maker fee on the other), in book transport (full snapshots versus L2 deltas) and in
-queue observability. Unifying them would put a third set of `if venue ==` branches through the
-money path, which is the last place that should carry venue conditionals. **[IMPLEMENTED]**
+**The Kalshi layer stays separate on purpose.** The venues differ in order semantics (an ask on
+one is a short buy priced in the long side's space, not at its complement), in fee sign (a maker
+credit on one, a maker fee on the other), in book transport (full snapshots versus L2 deltas) and
+in queue observability. Folding the Kalshi client into the Polymarket code would put `if venue ==`
+branches through the money path, which is the last place that should carry venue conditionals.
+The Kalshi client, book feed, fee model and scanner hold `Decimal` end to end; no maker engine
+runs on them in this tree. **[IMPLEMENTED] [TESTED]**
 
-Both engines now hold `Decimal` end to end. The Kalshi engine keeps a longer procedural `main()`
-and is retained because its book maintenance and queue instrumentation are the strongest parts of
-the tree. **[IMPLEMENTED] [TESTED]**
+## Pure logic out of the engine
+
+The maker's money arithmetic, quote policy and tape schemas were pulled out of the live async
+engine into pure modules: no maker state, no I/O, no clock (a timestamp helper takes its clock as a
+parameter). The rule is one owner per fact — a number, a schema or a path lives in one module and
+the others import it — so analytics and tests read fill accounting or a tape header without
+importing the engine as a utility library. `maker.py` re-exports the moved names for
+compatibility; new consumers import the owning module. A separate pin keeps every module under
+`bot/` from importing `scripts.*`, at module level or inside a function, so the library never
+depends on an operational entry point. **[IMPLEMENTED]** (the import boundary is **[TESTED]**)
 
 ## Data → decision → execution → settlement
 
@@ -125,7 +138,10 @@ These hold regardless of configuration.
   venue limits the *address*, not the process — per-process pacing cannot see the sum. Priority
   classes: a live maker outranks operator tools, which outrank collectors, and a waiter never takes
   a token while a higher class is waiting. A limiter response sets a ban flag that every acquirer
-  refuses on, the maker included, because every request issued during a ban extends it. A
+  refuses on, the maker included, because every request issued during a ban extends it. A repeat
+  or venue-timed limiter hit also arms a shared latch for the sending route (source address); every non-maker send on
+  that route checks it before acquiring and again at dispatch, and after a ban lifts the pacer
+  ramps back rather than refilling at once. A
   missing file starts full; a corrupt file refuses until repaired — a recovery call cannot spend
   an unknown budget. **[IMPLEMENTED]** (the bucket, priority and ban rules are **[TESTED]**)
 - **Venue-health backoff** (`bot/core/venue_backoff.py`). A separate, advisory latch: any producer
@@ -160,6 +176,21 @@ These hold regardless of configuration.
   listing. A refusal that never left the host is not an attempt; venue-answered attempts are
   bounded, and at the bound the lane pages once and receives no further requests. It never places.
   **[OBSERVED]**
+- **Repo-anchored operational paths** (`bot/core/tape_paths.py`). Every maker tape path is spelled
+  once and anchored to the repository root, never the process's working directory: a cwd-relative
+  operational path silently reads a different file under another cwd, and a loss cap reading an
+  empty ledger is a loss cap that never fires. Defaults resolve at call time (a `None` argument
+  becomes the module constant), so a test sandbox can redirect them. **[IMPLEMENTED]**
+- **Legacy state refused, not migrated** (`bot/core/maker_state.py`). The old single shared state
+  file is retired in favour of per-venue ledgers. A legacy file present at start refuses the start
+  with the remedy, whether or not a per-venue ledger exists beside it, so a stray restore never
+  sits unnoticed beside the live ledger and a sole ledger is never discarded. **[IMPLEMENTED]**
+- **Request tape** (`bot/core/request_tape.py`). One row per HTTP send to the venue gateway,
+  written from two seams that each see half the request — the budget funnel (who sent it, how long
+  the pacer held it) and the HTTP transport (send and response instants, status, connection setup)
+  — correlated through a context variable. Pure observability: it feeds no gate, pacer or retry, a
+  write failure is logged once and swallowed, and the live file rotates at a size cap.
+  **[IMPLEMENTED]**
 - **Alert delivery records** (`bot/core/alert_health.py`). A webhook that has been deleted answers
   with a status, not an exception, so delivery is classified from the response and written to a
   local durable ledger, never reported through the channel being judged. The recorder cannot
@@ -249,5 +280,7 @@ Pure, mocked, no network, no credentials. Two disciplines make the suite load-be
 A new function is pinned at its production call site with an argument the real producer wrote.
 Tests derive expected values from the constant they exercise, so a knob edit never forces a test
 edit; the conftest sandboxes every operational rail with autouse fixtures. The public suite is a
-subset: the Polymarket US maker's own tests are withheld with the launch tooling they import,
-so every claim about its cycle above carries **[IMPLEMENTED]** alone. **[TESTED]**
+subset: the Polymarket US maker's own tests, which also pin its extracted accounting,
+quote-policy and schema modules, are withheld with the launch tooling they import, so every claim
+about its cycle above carries **[IMPLEMENTED]** alone. The `bot/` → `scripts` import-boundary pin
+is exported. **[TESTED]**

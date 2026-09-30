@@ -14,8 +14,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import sys
 import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
 
 from bot.core import config
@@ -61,6 +63,32 @@ def _level_px_qty(lvl: dict) -> tuple[float, float] | None:
         return None
 
 
+def _level_wire(lvl: dict) -> tuple[Decimal, str, str] | None:
+    """ONE level → (price as finite Decimal for ordering, exact px wire string, exact qty wire
+    string), read from the same keys as `_level_px_qty`; None if it doesn't parse."""
+    try:
+        px = lvl["px"]
+        px_s = str(px["value"] if isinstance(px, dict) else px)
+        qty_s = str(lvl["qty"])
+        d = Decimal(px_s)
+        q = Decimal(qty_s)
+    except (KeyError, TypeError, InvalidOperation):
+        return None
+    if not (d.is_finite() and q.is_finite()):
+        return None
+    return d, sys.intern(px_s), qty_s          # few distinct prices across slugs
+
+
+def _nearest_levels(levels: list[dict], n: int, *,
+                    descending: bool) -> tuple[list[tuple[str, str]], bool]:
+    """The `n` nearest-to-touch levels as `(px_str, qty_str)` wire-string tuples (bids: price
+    descending, offers: ascending) and whether the frame carried more than `n` parseable levels.
+    Malformed levels are skipped. No reference to the frame's level dicts is kept."""
+    parsed = [w for lv in levels if (w := _level_wire(lv)) is not None]
+    parsed.sort(key=lambda t: t[0], reverse=descending)
+    return [(px, qty) for _, px, qty in parsed[:n]], len(parsed) > n
+
+
 class PolyUSOrderBookCache:
     # ── Two SEPARATE liveness concerns — do not conflate ────────────────────────────────────
     # 1) CONNECTION liveness → the websockets library's ping/pong: a dead socket closes in ~40s →
@@ -75,8 +103,14 @@ class PolyUSOrderBookCache:
     _PRUNE_AFTER_ABSENT_CYCLES = 2     # prune a slug only after it's been absent from discovery this long
                                        # (debounce vs a transient scanner error cold-pruning live markets)
 
-    def __init__(self, sdk: Any, *, source_ip: Optional[str] = None) -> None:
+    def __init__(self, sdk: Any, *, source_ip: Optional[str] = None,
+                 depth_levels: int | None = None) -> None:
         self._sdk = sdk
+        #: OPT-IN bounded ladder: retain the N nearest-to-touch RAW levels per side (get_ladder).
+        #: None = touch-only, no ladder state. Never widened by default (design
+        #: the private design notes: a default ladder duplicates depth memory).
+        self._depth_levels = depth_levels
+        self._ladders: dict[str, dict] | None = {} if depth_levels is not None else None
         #: The LOCAL address the WebSocket binds to; `None` takes `config.POLY_SOURCE_IP`, blank
         #: is the default route. The socket is not metered (a subscription is one connection, not
         #: a request stream) — it binds so that a collector moved to the secondary IP keeps ALL of
@@ -98,8 +132,8 @@ class PolyUSOrderBookCache:
         # re-sends the SAME stale transactTime, so this ages while `ts`/get_age stay fresh.
         # [VERIFIED 2026-07-14, poly_book_freshness_probe — LAST-MUTATION time, not a serve clock:
         # 0/78 advance on a byte-identical quiet book, 2/53 on a hot one at ratios 0.59/3.27 vs the
-        # read gap. SCOPE: steady state only.] ✅ Present on a live WS `marketData` frame 2026-08-12,
-        # so count_stale_books is LIVE on WS, not inert. Last-known kept when a frame omits it.
+        # read gap. SCOPE: steady state only.] ✅ Present on a live WS `marketData` frame 2026-08-12.
+        # Last-known kept when a frame omits it.
         self._transact_times: dict[str, str] = {}
         # slug -> (raw stats dict, market state str) from the full market_data frame. RAW, not parsed:
         # `parse_book_stats` computes *SetTime ages against read-time `now`, so parsing is at read.
@@ -110,6 +144,9 @@ class PolyUSOrderBookCache:
         # reads `Decimal(str(wire))` identically to a REST book (a float→str reconstruction would
         # launder binary error into the tick-tie cases the guard catches). Bounded to the TOUCH price.
         self._touch_raw: dict[str, dict] = {}
+        # slug -> wall receipt time of the frame `_touch_raw` was last built from. TAPE-ONLY (the
+        # maker's quote row); set and forgotten with `_touch_raw`, so bounded by the same slate.
+        self._frame_recv: dict[str, float] = {}
         self.subscriptions_ready = False
         self._on_update_callback: Optional[Callable[[], None]] = None
         self._ws: Any = None  # live MarketsWebSocket (SDK) while connected, else None
@@ -125,6 +162,24 @@ class PolyUSOrderBookCache:
         # OPT-IN (raw transport only): restrict the market_data (book) subscription to this subset;
         # the trade channel still covers everything. The venue caps subs PER CONNECTION (~30-36k).
         self.book_slugs: Optional[set[str]] = None
+        # OPT-IN (raw transport only): split the book subscribe into requests of at most this many
+        # slugs, each with its own requestId. None (default) = ONE request for the whole delta,
+        # byte-for-byte what every existing consumer — the maker included — sends today.
+        # MEASURED 2026-09-19 (the private design notes §  PROTOCOL FACTS): 100 slugs per
+        # request is accepted; 10 REQUESTS per connection is a hard ceiling (11 and 12 refused
+        # with `max subscriptions per connection reached` on two independent sockets).
+        self.subscribe_chunk_size: Optional[int] = None
+        # OPT-IN (raw transport only): a SERVICE-WIDE setup gate — duck-typed
+        # `await acquire(token) -> lease` / `release(lease)` / `await pace()`
+        # (scripts/poly_depth_service.SubscribeSetupGate). The raw loop holds the slot across
+        # connect+subscribe and RELEASES IT BEFORE `recv()`, so only one connection in the service
+        # is ever un-drained, and it paces its own requests inside that slot. None (default) = no
+        # gate, no pacing: today's behaviour, which every existing consumer keeps.
+        self.subscribe_setup_gate: Optional[Any] = None
+        # Identity the gate is keyed on — the OWNER that survives a cache rebuild (the depth
+        # service's `Connection`), so a recycle can take the slot and hand it to the task it
+        # starts. None falls back to this cache.
+        self.subscribe_setup_token: Any = None
         # Count of venue error frames mentioning subscriptions ('max subscriptions per connection
         # reached'). Nonzero = some slugs we asked for are NOT watched and nothing else will say so.
         self.subscribe_reject_count: int = 0
@@ -135,6 +190,10 @@ class PolyUSOrderBookCache:
         # frame, instead of graduating it to REST as if the feed were merely slow [2026-09-11].
         self.subscribe_rejected: set[str] = set()
         self._sub_requests: dict[str, list[str]] = {}
+        # Slugs `forget()` dropped while THIS socket still holds their subscription (forget sends
+        # no WS unsubscribe). A re-add re-watches locally: re-sending earns 'slug already
+        # subscribed', which rejects the whole batch. Cleared on reconnect with `_subscribed`.
+        self._venue_held: set[str] = set()
         # OPT-IN trade sink: called with the raw Trade frame for each print, ONLY when set. Defaults
         # None so the book path — and every live maker — is byte-for-byte unchanged.
         self.on_trade: Optional[Callable[[dict[str, Any]], None]] = None
@@ -201,7 +260,12 @@ class PolyUSOrderBookCache:
         self._stats.pop(slug, None)
         self._states.pop(slug, None)
         self._touch_raw.pop(slug, None)
+        self._frame_recv.pop(slug, None)
+        if self._ladders is not None:
+            self._ladders.pop(slug, None)
         self._absent_cycles.pop(slug, None)
+        if slug in self._subscribed:
+            self._venue_held.add(slug)
         self._subscribed.discard(slug)
         self.subscribe_rejected.discard(slug)
 
@@ -213,19 +277,20 @@ class PolyUSOrderBookCache:
         momentarily quiet, and only a slug ABSENT for `_PRUNE_AFTER_ABSENT_CYCLES` CONSECUTIVE cycles
         is pruned. `live` MUST be keyed identically to `_prices` (BARE slugs); otherwise no key
         matches and EVERYTHING is pruned. Sends no WS unsubscribe."""
-        for slug in list(self._prices):
+        # Iterate the UNION of every tracked-slug owner, MATERIALISED (the body mutates them):
+        # a slug whose frames are all ask-EMPTY never enters `_prices` (see _on_market_data — an
+        # ask=0.0 sentinel would poison every mid), so a `_prices`-only sweep never visited it and
+        # its MD state could never be reclaimed.
+        tracked = set(self._prices) | set(self._transact_times) | set(self._stats) \
+            | set(self._states) | set(self._touch_raw) | set(self._ladders or ()) | self._subscribed \
+            | self.subscribe_rejected | set(self._absent_cycles)
+        for slug in tracked:
             if slug in live:
                 self._absent_cycles.pop(slug, None)            # discovered → reset the absence count
             else:
                 n = self._absent_cycles.get(slug, 0) + 1
                 if n >= self._PRUNE_AFTER_ABSENT_CYCLES:
-                    self._prices.pop(slug, None)
-                    self._transact_times.pop(slug, None)
-                    self._stats.pop(slug, None)
-                    self._states.pop(slug, None)
-                    self._touch_raw.pop(slug, None)
-                    self._subscribed.discard(slug)
-                    self._absent_cycles.pop(slug, None)
+                    self.forget(slug)                          # owns the full per-slug cleanup set
                 else:
                     self._absent_cycles[slug] = n              # absent but under the debounce → keep
 
@@ -298,6 +363,37 @@ class PolyUSOrderBookCache:
             md["state"] = state
         return md
 
+    def frame_recv_ts(self, slug: str) -> Optional[float]:
+        """Wall receipt time of the frame `get_book_md(slug)` serves; None before any frame."""
+        return self._frame_recv.get(slug)
+
+    def get_ladder(self, slug: str) -> Optional[dict]:
+        """The retained N-level ladder for `slug`, or None when depth is off or no frame has arrived.
+        Shape: {"bids"/"offers": [(px_str, qty_str), ...] exact wire strings, nearest-touch first;
+        "bids_truncated"/"offers_truncated": frame had > N levels; "bids_retained"/"offers_retained":
+        len of each side; "depth_levels": N;
+        "transact_time": str | None; "wall": receipt time}."""
+        return None if self._ladders is None else self._ladders.get(slug)
+
+    def _retain_ladder(self, slug: str, payload: dict[str, Any], now: float) -> None:
+        if self._ladders is None or self._depth_levels is None:
+            return
+        n = self._depth_levels
+        bids, bids_trunc = _nearest_levels(payload.get("bids") or [], n, descending=True)
+        offers, offers_trunc = _nearest_levels(payload.get("offers") or [], n, descending=False)
+        self._ladders[slug] = {
+            "bids": bids, "offers": offers,
+            "bids_truncated": bids_trunc, "offers_truncated": offers_trunc,
+            "bids_retained": len(bids), "offers_retained": len(offers),
+            "depth_levels": n, "transact_time": payload.get("transactTime") or None,
+            "wall": now,
+        }
+
+    def _drop_ladder(self, slug: str) -> None:
+        """An unusable frame must not leave the previous ladder readable (reader sees None)."""
+        if self._ladders is not None:
+            self._ladders.pop(slug, None)
+
     def get_best_ask(self, token: str) -> Optional[float]:
         """Best ask for a token. Long side → bestAsk; short side → 1 − bestBid
         (None if that side has no quote)."""
@@ -335,34 +431,6 @@ class PolyUSOrderBookCache:
         slug, _is_short = parse_token(token)
         rec = self._prices.get(slug)
         return (time.time() - rec[4]) if rec else None
-
-    def count_stale_books(self, now: float, max_age: float, *,
-                          exclude_token: Optional[str] = None,
-                          in_window: Optional[set[str]] = None) -> int:
-        """Number of OTHER IN-WINDOW markets whose last server transactTime is older than `max_age`
-        — the CROSS-MARKET origin-freeze signal. An origin-side freeze stalls many LIVE markets'
-        transactTime at the same instant; a single illiquid book stale while neighbors tick does NOT.
-        Counts ONLY confirmable staleness (transactTime present AND aged past `max_age`).
-
-        `in_window` (bare slugs, from common.in_window_slugs) scopes the peer set to markets whose
-        game is LIVE now — load-bearing, since unscoped an UPCOMING or just-FINISHED game counts as a
-        stale peer and falsely confirms a freeze. ⚠️ `in_window=None` = UNSCOPED exists ONLY for the
-        raw-mechanic unit tests; NEVER pass None from a decision path. An EMPTY set → 0 peers → no
-        reject (fail toward firing). `exclude_token` is the firing market itself."""
-        from bot.poly_us.client import transact_age_s   # lazy: keep client import off feed load
-        exclude_slug = parse_token(exclude_token)[0] if exclude_token else None
-        n = 0
-        for slug, tt in self._transact_times.items():
-            if slug == exclude_slug:
-                continue
-            # in_window is None ONLY in the raw-mechanic unit tests (unscoped = pre-fix full slate).
-            # The fire path always passes the scoped set, so this filter is live in production.
-            if in_window is not None and slug not in in_window:
-                continue   # out-of-window (pre-game / finished) → legitimately quiet, not freeze evidence
-            age = transact_age_s(tt, now)
-            if age is not None and age > max_age:
-                n += 1
-        return n
 
     def _note_book(self, slug: str, ask: float, depth: float,
                    bid: float, bid_depth: float) -> None:
@@ -439,12 +507,14 @@ class PolyUSOrderBookCache:
                 bid_levels = [pq for pq in (_level_px_qty(l) for l in payload.get("bids", []))
                               if pq is not None]
                 bid = max(p for p, _ in bid_levels) if bid_levels else 0.0
+                self._frame_recv[slug] = _now
                 self._touch_raw[slug] = {
                     "offers": [],
                     "bids": [lv for lv in payload.get("bids", [])
                              if (pq := _level_px_qty(lv)) is not None and pq[0] == bid],
                     "offers_key_absent": "offers" not in payload,
                 }
+                self._retain_ladder(slug, payload, _now)
                 tt = payload.get("transactTime")
                 if tt:
                     self._transact_times[slug] = tt
@@ -461,6 +531,7 @@ class PolyUSOrderBookCache:
             if not ask_levels:
                 log.warning(f"poly_us_feed: market_data for {slug} had no parseable offer "
                             f"levels — sample={offers[:2]!r}")
+                self._drop_ladder(slug)
                 return
             ask = min(p for p, _ in ask_levels)
             depth = sum(q for p, q in ask_levels if p == ask)
@@ -489,14 +560,18 @@ class PolyUSOrderBookCache:
                     self._states[slug] = state
                 # Retain the RAW touch levels (exact wire strings) — match on the parsed float
                 # price to the touch we just derived; the raw dicts carry the unlaundered value.
+                self._frame_recv[slug] = _now
                 self._touch_raw[slug] = {
                     "offers": [lv for lv in offers
                                if (pq := _level_px_qty(lv)) is not None and pq[0] == ask],
                     "bids": [lv for lv in payload.get("bids", [])
                              if (pq := _level_px_qty(lv)) is not None and pq[0] == bid],
                 }
+                self._retain_ladder(slug, payload, _now)
                 if self._on_update_callback:
                     self._on_update_callback()
+            else:
+                self._drop_ladder(slug)
         except Exception as e:
             log.warning(f"poly_us_feed: error parsing market_data: {e} — "
                         f"payload={str(message.get('marketData', {}))[:400]!r}")
@@ -522,12 +597,16 @@ class PolyUSOrderBookCache:
             # ACK observation: a subscribe reject means slugs we believe watched are NOT —
             # `_subscribed` records the ASK. This counter is what a measurement host health-gates on.
             err_txt = str(message.get("error") or "")
-            if "subscription" in err_txt.lower():
+            # ANY error answering one of our subscribe requestIds is a reject of that chunk,
+            # whatever its wording ('slug already subscribed: <slug>' carries no "subscription").
+            if (str(message.get("requestId") or "") in self._sub_requests
+                    or "subscription" in err_txt.lower()):
                 self.subscribe_reject_count += 1
                 # Un-subscribe the ASK: `_subscribed` is the dedup set, so leaving the slugs in
                 # it means no later resubscribe ever re-sends them.
                 rejected = self._sub_requests.pop(str(message.get("requestId") or ""), [])
                 self._subscribed.difference_update(rejected)
+                self._venue_held.difference_update(rejected)   # forgotten before the reject: never held
                 self.subscribe_rejected.update(rejected)
                 # SELF-HEAL: the budget is per CONNECTION, so ask the recv loop to bounce the
                 # socket — the reconnect resubscribes every tracked slug in one request and the
@@ -621,12 +700,26 @@ class PolyUSOrderBookCache:
         while True:
             self.subscriptions_ready = False
             self._raw_ws = None
+            # OPT-IN serialized setup: taken BEFORE connect (the socket is un-drained from the
+            # moment it opens) and released as soon as the subscribe is out — never held across
+            # the receive loop. Covers the INTERNAL reconnect too: several sockets bouncing
+            # together is exactly when un-drained setups would collide.
+            # ⚠️ Taken again on EVERY reconnect, the internal 5 s backoff loop included: a
+            # socket that fails permanently keeps re-entering the wave. Deliberate — a failing
+            # connection must be able to recover its place — and bounded by that 5 s backoff.
+            gate, token = self.subscribe_setup_gate, self._setup_token()
+            lease: Optional[int] = None
+            if gate is not None:
+                lease = await gate.acquire(token)
             try:
                 async with websockets.connect(
                     _WS_URL,
                     additional_headers=self._auth_headers(),
                     ping_interval=20,
                     ping_timeout=20,
+                    # ⛔ NO `open_timeout=` HERE ON PURPOSE: the library default (10 s in
+                    # websockets 16.0) is what `poly_depth_service.WS_OPEN_TIMEOUT_S` assumes when
+                    # it sizes the setup slot's budget. Setting one here must update that too.
                     max_size=None,
                     # Forwarded to `loop.create_connection`; omitted entirely when blank so the
                     # default route stays the default route.
@@ -635,13 +728,21 @@ class PolyUSOrderBookCache:
                     self._raw_ws = ws
                     self._subscribed.clear()   # fresh socket → nothing subscribed yet
                     self._sub_requests.clear()
+                    self._venue_held.clear()
                     self.subscribe_rejected.clear()
                     # …and a bounce this socket never served: a drop for ANY other reason already
                     # gave us the fresh budget, so it must not cost an extra reconnect.
                     self._reject_reconnect_due = False
                     log.info("poly_us_feed: raw WebSocket connected.")
-                    await self._send_subscribe_raw(list(self._prices.keys()))
-                    self.subscriptions_ready = True
+                    try:
+                        await self._send_subscribe_raw(list(self._prices.keys()))
+                        self.subscriptions_ready = True
+                    finally:
+                        # Out of setup: the recv loop below drains this socket from here on, so
+                        # the next connection may start its own setup even if we just raised.
+                        if lease is not None:
+                            gate.release(lease)
+                            lease = None
                     if self.gap_log is not None and self._gap_started_mono is not None:
                         # GAP RECORD: (disconnect, resubscribe-complete), monotonic. A measurement
                         # consumer excludes any event window overlapping one — those frames were LOST.
@@ -697,6 +798,11 @@ class PolyUSOrderBookCache:
             except Exception as e:
                 log.error(f"poly_us_feed: raw WS error: {e}. Reconnecting in 5s…")
             finally:
+                if lease is not None:
+                    # connect() itself failed, or the task was cancelled mid-setup — the slot must
+                    # not die with us.
+                    gate.release(lease)
+                    lease = None
                 if self.gap_log is not None and self._raw_ws is not None \
                         and self._gap_started_mono is None:
                     # Socket that HAD connected just died — open a gap record; closed at the
@@ -706,6 +812,10 @@ class PolyUSOrderBookCache:
                 self._raw_ws = None
             await asyncio.sleep(5)
 
+    def _setup_token(self) -> Any:
+        """Identity the setup gate keys on: the owner that survives a cache rebuild, else us."""
+        return self.subscribe_setup_token if self.subscribe_setup_token is not None else self
+
     async def _send_subscribe_raw(self, slugs: list[str]) -> None:
         """Subscribe to slugs NOT already subscribed on this socket (the server rejects duplicates);
         sends only the delta and marks them subscribed on success.
@@ -713,26 +823,44 @@ class PolyUSOrderBookCache:
         ⚠️ The venue caps SUBSCRIPTIONS PER CONNECTION (observed 2026-08-13: 17,924 slugs × book+trade
         ≈ 35.8k → 'max subscriptions per connection reached'; 14,786 × 2 ≈ 29.6k worked). It also
         appears to cap subscribe REQUESTS per connection: 2026-09-12 the live maker's socket took
-        10 requests (15 slugs total) and rejected the 11th with the same error — hypothesis, ONE
-        night, one socket. Hence one request per slate apply, and the reject-driven reconnect that
-        refills the budget. `book_slugs`
+        10 requests (15 slugs total) and rejected the 11th with the same error. MEASURED 2026-09-19
+        (the private design notes §  PROTOCOL FACTS): 10 requests per connection is a HARD
+        ceiling on two independent sockets, and 100 slugs in one request is accepted. Hence one
+        request per slate apply by default, the OPT-IN `subscribe_chunk_size` for a bulk consumer,
+        and the reject-driven reconnect that refills the budget. `book_slugs`
         restricts the market_data subscription to a subset while the trade channel still covers every
         slug; None (default) = both channels for everything, which every book reader keeps."""
         if self._raw_ws is None:
             return
+        held = [s for s in slugs if s in self._venue_held]
+        self._venue_held.difference_update(held)
+        self._subscribed.update(held)            # still held by the venue: re-watch, never re-send
         new = [s for s in slugs if s not in self._subscribed]
         if not new:
             return
         book_new = (new if self.book_slugs is None
                     else [s for s in new if s in self.book_slugs])
         if book_new:
-            payload = self._subscribe_payload(book_new)
-            self._sub_requests[payload["subscribe"]["requestId"]] = list(book_new)
-            # ponytail: no success ack exists, so the map is bounded by age — a collector that
-            # resubscribes every cycle would otherwise grow it for the socket's life.
-            while len(self._sub_requests) > 256:
-                del self._sub_requests[next(iter(self._sub_requests))]
-            await self._raw_ws.send(json.dumps(payload))
+            # DEFAULT: one request for the whole delta — `size` is the delta itself, so the loop
+            # runs once and sends exactly the payload this path has always sent. Chunking and
+            # pacing are OPT-IN (see `subscribe_chunk_size` / `subscribe_setup_gate`).
+            # `max(1, ...)`: a non-positive chunk size would make the range empty — ZERO
+            # requests sent while `_subscribed` below still marks every slug watched. Silent
+            # blindness is the one outcome this path must never produce.
+            size = max(1, self.subscribe_chunk_size or len(book_new))
+            for i in range(0, len(book_new), size):
+                chunk = book_new[i:i + size]
+                if self.subscribe_setup_gate is not None:
+                    await self.subscribe_setup_gate.pace()
+                payload = self._subscribe_payload(chunk)
+                # One requestId per chunk, mapped to ITS slugs: a refusal names only the
+                # requestId, and must mark that chunk rejected and no other.
+                self._sub_requests[payload["subscribe"]["requestId"]] = list(chunk)
+                # ponytail: no success ack exists, so the map is bounded by age — a collector that
+                # resubscribes every cycle would otherwise grow it for the socket's life.
+                while len(self._sub_requests) > 256:
+                    del self._sub_requests[next(iter(self._sub_requests))]
+                await self._raw_ws.send(json.dumps(payload))
         # OPT-IN second subscription on the SAME socket, measurement path only. Sent for the SAME
         # delta, so `_subscribed` stays the single source of truth; a failure is NOT swallowed.
         if self.subscribe_trades_too:

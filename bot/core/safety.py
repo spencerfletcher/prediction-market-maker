@@ -8,174 +8,21 @@ Stateless safety checks for the trading loop:
                                `{"lanes": ["probe"]}` to halt only the named Poly maker lanes.
                                Every other content — empty (the documented `touch`), malformed,
                                or an empty list — is a GLOBAL pause, and a caller that passes no
-                               `lane` (arb bot, Kalshi maker) always halts on any file.
-  is_daily_loss_cap_hit()    — has today's net P&L breached DAILY_LOSS_LIMIT?
-  daily_realized_loss()      — today's REALIZED losses from execution_pnl.csv
+                               `lane` (Kalshi maker) always halts on any file.
 
-Pure functions — no shared state with BotRunner. The cross-arb loop calls
-both checks every cycle; the same-platform loop relies on PositionTracker's
-own stranded-position pause.
+Pure functions — no shared state.
 """
 from __future__ import annotations
 
-import csv
 import json
 import logging
 import os
 import time
-from datetime import datetime, timezone
-
-from decimal import InvalidOperation
 
 from bot.core import config
-from bot.core.money import ZERO as _ZERO, parse_wire
 from bot.core.logger import get_logger
 
 log = get_logger(__name__)
-
-
-def _nonfinite_loss(where: str) -> float:
-    """A non-finite `amount` in execution_pnl.csv → report an INFINITE loss, so the cap FIRES.
-
-    Fail-closed, deliberately, and it fixes a defect in BOTH directions:
-      • Infinity (old float path): `inf > budget` already halted trading. Skipping the row — as an
-        earlier version of this guard did — would have let a real, unrecorded loss through silently.
-        That was a direction regression; this preserves the halt.
-      • NaN (old float path): `nan > budget` is False, so a single NaN row SILENTLY DISABLED the cap
-        entirely. Under Decimal it is worse still — `max(_ZERO, Decimal("NaN"))` RAISES
-        InvalidOperation, which would escape through runner._trading_halted's 5s check.
-    Either way the value is unusable, and the only safe reading of an unusable loss figure is
-    "assume the worst". Logged loudly: this is the sole input to both caps, so a corrupted row must
-    never pass unnoticed."""
-    log.warning(f"🛑 Non-finite amount in {_EXEC_PNL_PATH} ({where}) — treating as an INFINITE loss "
-                f"so the cap fires. The loss file is corrupt; inspect it before resuming.")
-    return float("inf")
-
-
-_EXEC_PNL_PATH = "logs/execution_pnl.csv"
-
-
-def daily_realized_loss(day: str | None = None) -> float:
-    """REALIZED losses for ONE UTC day from logs/execution_pnl.csv (positive = loss).
-
-    Same buckets and same loss-only rule as cumulative_realized_loss — that function is the
-    reference; this one just windows it to a day. Counts `execution_cost` (loss-positive: realized
-    flatten/strand) and the LOSS side of `realized_settled` (settled void/divergence). NEVER
-    `marked_unsettled` (booked, optimistic, always positive) and never a settled PROFIT — a good
-    settlement must not FUND the day's loss budget. Missing/unreadable file → 0.0: a cap is a floor,
-    a transient read error must not wedge it.
-
-    ⚠️ This REPLACES compute_daily_pnl, which could not fire. It summed `guaranteed_profit` from
-    trades.log — `shares × edge`, > 0 BY CONSTRUCTION for anything that fires (edge >= the 2% floor)
-    — while flatten/strand costs go to execution_pnl.csv and never reach trades.log. So the sum was
-    always >= 0 and `pnl < -limit` was unreachable for ANY limit > 0, in any market condition. Not a
-    mis-measured cap: a cap with no trigger.
-
-    NOT redundant with cumulative_realized_loss: that is a LIFETIME ratchet ("stop after $X of
-    losses ever"); this is a rate limiter ("stop after $X today"). Only this catches a day of many
-    unwinds early — the Σ flatten 70.60 vs Σ won 4.50 shape. Under a <n> lifetime budget, eight <n>
-    loss-days bleed without tripping the ratchet.
-    """
-    target = day or datetime.now(timezone.utc).date().isoformat()
-    # Decimal accumulation (migration Phase 3b-lite): amounts are decimal STRINGS in the CSV, so
-    # parse_wire is exact and the running total carries no drift. This total is compared against a
-    # money CAP below — the one place accumulated error could flip a safety decision at the boundary.
-    total = _ZERO
-    try:
-        with open(_EXEC_PNL_PATH, newline="", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                if not (row.get("timestamp") or "").startswith(target):
-                    continue
-                bucket = row.get("bucket", "")
-                if bucket not in ("execution_cost", "realized_settled"):
-                    continue
-                try:
-                    amount = parse_wire(row.get("amount") or 0)
-                except (TypeError, ValueError, InvalidOperation):
-                    continue
-                if not amount.is_finite():
-                    return _nonfinite_loss("daily")          # fail-CLOSED
-                total += max(_ZERO, amount) if bucket == "execution_cost" else max(_ZERO, -amount)
-    except FileNotFoundError:
-        return 0.0
-    except OSError as exc:
-        log.warning(f"Daily realized-loss read error: {exc}")
-        return 0.0
-    return float(total)
-
-
-def is_daily_loss_cap_hit() -> bool:
-    """True (and log a warning) if today's REALIZED losses exceed DAILY_LOSS_LIMIT. 0 = off."""
-    limit = config.DAILY_LOSS_LIMIT
-    if limit <= 0:
-        return False
-    loss = daily_realized_loss()
-    if loss > limit:
-        log.warning(
-            f"🛑 Daily loss cap hit: realized losses today = ${loss:.2f} "
-            f"(limit=${limit:.2f}). No new trades until tomorrow UTC."
-        )
-        return True
-    return False
-
-
-
-def cumulative_realized_loss() -> float:
-    """Sum of REALIZED losses across the whole run (CUMULATIVE, not windowed) from
-    logs/execution_pnl.csv:
-      • every `execution_cost` row — realized flatten/strand cost (`amount` is loss-positive)
-      • the loss side of any `realized_settled` row — settled void/divergence (negative P&L)
-    NEVER counts `marked_unsettled`: a run cannot fund a loss cap on booked, unsettled edge
-    (which is always positive). Reads line-by-line each ~5s halt check. Returns 0.0 if the
-    file is missing/unreadable — the cap is a floor, a transient read error must not wedge it.
-    """
-    # Decimal accumulation (Phase 3b-lite) — see daily_realized_loss. This is the LIFETIME total,
-    # so it is the accumulator most exposed to drift, and it gates the cumulative budget.
-    total = _ZERO
-    try:
-        with open(_EXEC_PNL_PATH, newline="", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                bucket = row.get("bucket", "")
-                if bucket not in ("execution_cost", "realized_settled"):
-                    continue
-                try:
-                    amount = parse_wire(row.get("amount") or 0)
-                except (TypeError, ValueError, InvalidOperation):
-                    continue
-                if not amount.is_finite():
-                    return _nonfinite_loss("cumulative")     # fail-CLOSED
-                # execution_cost amounts are loss-positive; realized_settled is signed P&L
-                # (negative = loss). Count only the loss side of each.
-                total += max(_ZERO, amount) if bucket == "execution_cost" else max(_ZERO, -amount)
-    except FileNotFoundError:
-        return 0.0
-    except OSError as exc:
-        log.warning(f"Realized-loss read error: {exc}")
-        return 0.0
-    return float(total)
-
-
-def is_exec_cost_cap_hit() -> bool:
-    """True (and log) if cumulative realized loss has breached KALSHI_EXEC_COST_BUDGET.
-
-    CUMULATIVE + monotonic → once breached it stays breached: NO auto-resume (unlike a
-    rolling window or the UTC-resetting daily cap). Independent of booked/marked edge, so a
-    losing run can't keep funding itself. The void/divergence tail is NOT bounded by the
-    per-trade 25% flatten cap — a void can lose most of a leg (LFMP) — so this campaign-total
-    cap is the real floor. 0 budget = disabled.
-    """
-    budget = config.KALSHI_EXEC_COST_BUDGET
-    if budget <= 0:
-        return False
-    loss = cumulative_realized_loss()
-    if loss > budget:
-        log.critical(
-            f"🛑 Realized-loss cap breached: ${loss:.2f} cumulative realized loss "
-            f"(flatten/strand + settled void/divergence) > ${budget:.2f} budget. "
-            f"Halting new trades — no auto-resume."
-        )
-        return True
-    return False
 
 
 #: Cap on the kill-switch file's read. It is a hand-written control file of a few dozen bytes;
@@ -313,3 +160,123 @@ def is_paused(lane: str | None = None) -> bool:
         f"⏸️  Kill switch active — '{path}' exists{scope_note}. Remove it to resume trading."
     )
     return True
+
+
+# ── abandon.json — the ONE explicit escape hatch out of feed quarantine ───────────────────────
+# the private design notes
+
+def abandon_path() -> str:
+    """`abandon.json`, beside whatever `KILL_SWITCH_FILE` points at."""
+    directory = os.path.dirname(config.KILL_SWITCH_FILE) or "."
+    return os.path.join(directory, "abandon.json")
+
+
+def abandon_requested(run_id: str, lane: str | None, *, path: str | None = None) -> bool:
+    """True only when the file names EXACTLY this run AND this lane.
+
+    ⛔ THE OPPOSITE OF `is_paused`'s AMBIGUITY RULE, AND DELIBERATELY SO. An ambiguous pause
+    halts MORE, which is the safe direction; an ambiguous abandon would EXIT more, which is the
+    unsafe one — it would recreate the uncertified-exit class quarantine exists to remove, and a
+    stale file left on disk would hit a successor run. A bare `touch abandon.json`, a mismatched
+    run id and a missing lane are all IGNORED, and the mismatch is logged.
+    """
+    return names_exactly_this_run(path or abandon_path(), run_id, lane, kind="abandon")
+
+
+def names_exactly_this_run(p: str, run_id: str, lane: str | None, *, kind: str) -> bool:
+    """`{"run_id": ..., "lane": ...}` at `p` naming EXACTLY this run and lane.
+
+    ⛔ THE ONE MATCHER for every control that ENDS a run on an operator's word (`abandon.json`,
+    `operator_roll.json` and the supervisor's roll PERMIT). Missing, unreadable, malformed,
+    bare-touched, or naming another run/lane are all False and the mismatch is logged: an
+    ambiguous end-the-run control would exit MORE, which is the unsafe direction, and a stale
+    file left on disk must never reach a successor run.
+    """
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            body = json.load(fh)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        log.error(f"{kind} file '{p}' is unreadable ({exc!r}) — IGNORED; the run continues. "
+                  f"Write {{\"run_id\": ..., \"lane\": ...}} naming this run to act on it.")
+        return False
+    want_run = str(body.get("run_id") or "") if isinstance(body, dict) else ""
+    want_lane = str(body.get("lane") or "") if isinstance(body, dict) else ""
+    if want_run == str(run_id) and want_lane == str(lane or ""):
+        log.error(f"⛔ {kind} file '{p}' names run {run_id!r} lane {want_lane!r} — it applies "
+                  f"to THIS run.")
+        return True
+    log.warning(f"{kind} file '{p}' names run_id={want_run!r} lane={want_lane!r}; this process "
+                f"is run_id={run_id!r} lane={lane!r} — IGNORED, the run continues.")
+    return False
+
+
+# ── operator_roll — an INTENTIONAL early end with an authorized successor ─────────────────
+# ⛔ TWO FILES, AND THE CHILD HONOURS ONLY THE SECOND. `operator_roll.json` is the operator's
+# REQUEST; the SUPERVISOR owns authorization (successor reach, maintenance, quarantine, health)
+# and writes `operator_roll_permit.json` naming the exact run only once every gate passes. A child
+# that honoured the raw request would end before anyone proved a successor is lawful.
+# ⛔ NOT a second abandon path: the permit ends the run through TODAY'S teardown — quarantine
+# T1–T3, cancel-all, reconcile-pending and the venue sweep all still run; a WARM permit
+# (`"flatten": false`) skips only the flatten, leaving the residual as the successor's carry.
+
+#: The durable end reason a consumed permit stamps on the teardown certification row.
+OPERATOR_ROLL_END_REASON = "operator_roll"
+#: The durable end reason the maker stamps when its WS fallback window expires into a halt.
+WS_FALLBACK_END_REASON = "ws_fallback_expired"
+#: The durable end reasons the maker stamps on its near-cap WS halt: the grace expired, keyed by
+#: the episode kind (`PolyMaker._ws_episode_kind`), or the socket-bounce budget ran out. Exact
+#: tokens — an unknown kind stamps nothing.
+WS_GRACE_END_REASONS = {"socket_close": "ws_socket_close_grace_expired",
+                        "partial_freeze": "ws_partial_freeze_grace_expired"}
+WS_BOUNCE_END_REASON = "ws_socket_bounce_budget_exhausted"
+
+
+def operator_roll_request_path() -> str:
+    """`operator_roll.json`, beside whatever `KILL_SWITCH_FILE` points at. OPERATOR-WRITTEN."""
+    directory = os.path.dirname(config.KILL_SWITCH_FILE) or "."
+    return os.path.join(directory, "operator_roll.json")
+
+
+def operator_roll_permit_path() -> str:
+    """`operator_roll_permit.json`, beside it. SUPERVISOR-WRITTEN, never by hand."""
+    directory = os.path.dirname(config.KILL_SWITCH_FILE) or "."
+    return os.path.join(directory, "operator_roll_permit.json")
+
+
+def operator_roll_requested(run_id: str, lane: str | None, *, path: str | None = None) -> bool:
+    """Does the operator's REQUEST name exactly this run and lane? Supervisor-only reader."""
+    return names_exactly_this_run(path or operator_roll_request_path(), run_id, lane,
+                                  kind="operator_roll request")
+
+
+def operator_roll_permitted(run_id: str, lane: str | None, *, path: str | None = None) -> bool:
+    """Does the SUPERVISOR'S PERMIT name exactly this run and lane? The ONLY thing the child
+    honours — never `operator_roll.json` itself."""
+    return names_exactly_this_run(path or operator_roll_permit_path(), run_id, lane,
+                                  kind="operator_roll permit")
+
+
+def _json_dict(p: str) -> dict:
+    """The JSON object at `p`, or `{}` when it is missing, unreadable or not an object."""
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            body = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def operator_roll_request_warm(*, path: str | None = None) -> bool:
+    """Does the operator's REQUEST carry `"mode": "warm"` (end WITHOUT the teardown flatten)?
+    Anything else — absent, another value, unreadable — is a cold roll. Supervisor-only reader;
+    call it only after `operator_roll_requested` matched."""
+    return _json_dict(path or operator_roll_request_path()).get("mode") == "warm"
+
+
+def operator_roll_skips_flatten(*, path: str | None = None) -> bool:
+    """Does the SUPERVISOR'S PERMIT say `"flatten": false`? Only an explicit False skips: an
+    absent key (a permit written before warm rolls existed) or an unreadable file flattens.
+    Call it only after `operator_roll_permitted` matched."""
+    return _json_dict(path or operator_roll_permit_path()).get("flatten") is False

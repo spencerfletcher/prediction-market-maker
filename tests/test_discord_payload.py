@@ -182,7 +182,8 @@ def test_dead_webhook_status_is_recorded_as_a_failure(monkeypatch):
 
     monkeypatch.setattr(alerts._requests, "post", lambda url, **kw: _Dead())
     monkeypatch.setattr(alerts.alert_health, "record_delivery",
-                        lambda channel, ok, detail: recorded.append((channel, ok, detail)))
+                        lambda channel, ok, detail, **kw:
+                        recorded.append((channel, ok, detail)))
     monkeypatch.setattr(alerts.alert_health, "record_failure", lambda *a, **kw: None)
 
     alerts._execute_quietly(alerts.DiscordWebhook(url="https://discord/dead", timeout=10))

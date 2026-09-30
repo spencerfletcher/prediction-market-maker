@@ -86,7 +86,11 @@ import json
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
-TOP_KEYS = {"updated", "note", "books", "run_id"}
+#: ⛔ ALLOW-LIST, nothing here is REQUIRED. `rev` is the writers' escape hatch: the maker keys
+#: change detection on sha256(bytes), so a writer deliberately re-presenting byte-identical
+#: content mints a fresh `rev` to move the digest. The reader never reads its value — a document
+#: without one is normal, which is what makes shipping it ahead of the writers safe.
+TOP_KEYS = {"updated", "note", "books", "run_id", "rev"}
 BOOK_KEYS = {"cap_fills", "size", "quote", "clear_adverse_latch"}
 QUOTE_MODES = {"normal", "reduce_only"}
 

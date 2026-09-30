@@ -1,4 +1,7 @@
 """Tests for PolyUSClient — parsing & translation against a mocked SDK."""
+import asyncio
+import time
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -102,55 +105,6 @@ async def test_get_best_ask_parses_marketdata(monkeypatch):
     )
     ask = await client.get_best_ask("x")
     assert ask == pytest.approx(0.24)
-
-
-class _FakeSettlementMarkets:
-    def __init__(self, resp):
-        self._resp = resp
-    async def settlement(self, slug):
-        self._last_slug = slug
-        return self._resp
-
-
-@pytest.mark.asyncio
-async def test_get_settlement_parses_numeric_field():
-    # Live API returns {"slug":..,"settlement":<number>} (NOT settlementPrice:Amount).
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._dry_run = False
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeSettlementMarkets({"slug": "x", "settlement": 1})
-    assert await client.get_settlement("aec-mlb-tor-bos") == pytest.approx(1.0)
-
-
-@pytest.mark.asyncio
-async def test_get_settlement_zero_is_valid_not_missing():
-    # A definite long-LOSS settles at 0 (falsy); must NOT read as not-yet-settled.
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._dry_run = False
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeSettlementMarkets({"slug": "x", "settlement": 0})
-    assert await client.get_settlement("aec-mlb-tor-bos::short") == pytest.approx(0.0)
-
-
-@pytest.mark.asyncio
-async def test_get_settlement_amount_dict_fallback():
-    # Tolerate the SDK-typed settlementPrice:Amount shape too.
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._dry_run = False
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeSettlementMarkets(
-        {"settlementPrice": {"value": "0.4300", "currency": "USD"}}
-    )
-    assert await client.get_settlement("x") == pytest.approx(0.43)
-
-
-@pytest.mark.asyncio
-async def test_get_settlement_missing_returns_none():
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._dry_run = False
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeSettlementMarkets({"slug": "x"})   # no settlement field
-    assert await client.get_settlement("x") is None
 
 
 class _FakeBookMarkets:
@@ -331,13 +285,6 @@ def test_transact_age_s_none_on_missing_or_junk():
     assert transact_age_s("not-a-timestamp", 1000.0) is None
 
 
-# ── would-fire sampler depth comparability ──────────────────────────────────────────
-# The sampler (kalshi_arb._sample_book_evolution) switched its REST source from
-# get_book_depth → get_fill_quote so one fetch yields the REST ask AND best-level depth.
-# rest_poly_depth must stay equal to the old get_book_depth value or the WS-vs-REST depth
-# comparison silently changes meaning. SHORT tokens are where a bid-space/ask-space mismatch
-# would hide, so this is a PERMANENT guard (not a one-time live eyeball that may skip short).
-
 def _book_q(state, offers=None, bids=None):
     """Like _book but per-level qty: pass (px, qty) tuples."""
     md = {"state": state}
@@ -346,46 +293,6 @@ def _book_q(state, offers=None, bids=None):
     if bids is not None:
         md["bids"] = [{"px": {"value": f"{p}", "currency": "USD"}, "qty": f"{q}"} for p, q in bids]
     return {"marketData": md}
-
-
-def _sampler_best_level_depth(levels):
-    """The exact best-level reduction the sampler runs on get_fill_quote's ask_levels:
-    best = min ask price (drawn from the list, so the minimal level satisfies p <= best
-    exactly — no fragile float-equality), sum qty at-or-below it."""
-    if not levels:
-        return None
-    best = min(p for p, _ in levels)
-    return sum(q for p, q in levels if p <= best)
-
-
-@pytest.mark.asyncio
-async def test_sampler_depth_matches_get_book_depth_long():
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._dry_run = False
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeBookMarkets(
-        _book_q("MARKET_STATE_OPEN", offers=[(0.48, 40), (0.49, 100)])
-    )
-    old = await client.get_book_depth("aec-mlb-tor-bos")
-    _ask, _state, levels, _tx, _stats = await client.get_fill_quote("aec-mlb-tor-bos")
-    assert old == _sampler_best_level_depth(levels) == 40.0   # qty at best offer 0.48
-
-
-@pytest.mark.asyncio
-async def test_sampler_depth_matches_get_book_depth_short():
-    # Short bid 0.30 (qty 40) is an ASK at 1−0.30=0.70. get_book_depth sums qty at the
-    # MAX bid (0.30); the new path sums qty at the MIN ask (0.70) — same physical level,
-    # so the same qty. This is the case the comparability claim could be quietly false on.
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._dry_run = False
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeBookMarkets(
-        _book_q("MARKET_STATE_OPEN", bids=[(0.30, 40), (0.29, 100)])
-    )
-    old = await client.get_book_depth("aec-mlb-tor-bos::short")
-    _ask, _state, levels, _tx, _stats = await client.get_fill_quote("aec-mlb-tor-bos::short")
-    assert _ask == pytest.approx(0.70)                       # 1 − best bid 0.30
-    assert old == _sampler_best_level_depth(levels) == 40.0  # space-invariant qty
 
 
 @pytest.mark.asyncio
@@ -704,39 +611,6 @@ async def test_sell_back_does_NOT_resell_when_the_reply_is_LOST():
         "and re-offering it is how a long becomes a naked short")
 
 
-# ── get_book_depth: authoritative REST depth for the would-fire sampler ──────────
-
-@pytest.mark.asyncio
-async def test_get_book_depth_sums_qty_at_best_level_long():
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._sdk = type("S", (), {})()
-    # two offers at the best price 0.24 (summed), one deeper at 0.25 (ignored). qty=100 each.
-    client._sdk.markets = _FakeBookMarkets(_book("MARKET_STATE_OPEN", offers=[0.24, 0.24, 0.25]))
-    assert await client.get_book_depth("slug-x") == pytest.approx(200.0)
-
-
-@pytest.mark.asyncio
-async def test_get_book_depth_short_uses_best_bid_level():
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeBookMarkets(_book("MARKET_STATE_OPEN", bids=[0.47, 0.46]))
-    assert await client.get_book_depth("aec-mlb-tor-bos::short") == pytest.approx(100.0)  # best bid 0.47 only
-
-
-@pytest.mark.asyncio
-async def test_get_book_depth_none_on_empty_and_error():
-    client = PolyUSClient.__new__(PolyUSClient)
-    client._sdk = type("S", (), {})()
-    client._sdk.markets = _FakeBookMarkets(_book("MARKET_STATE_OPEN", offers=[]))
-    assert await client.get_book_depth("slug-x") is None
-
-    class _Boom:
-        async def book(self, slug):
-            raise RuntimeError("network")
-    client._sdk.markets = _Boom()
-    assert await client.get_book_depth("slug-x") is None       # fail-closed
-
-
 # ── sell_back partial fills (the IOC consequence) ─────────────────────────────────────────────
 # Poly rewrites our FOK->IOC [VERIFIED 2026-07-15 on a real order], so a SELL can partial-fill.
 # sell_back's "try best, retry 2c worse" design assumed all-or-nothing: attempt 1 either filled
@@ -980,6 +854,8 @@ def _gtc_client(best_ask: str | None = None, best_bid: str | None = None) -> Pol
     # real constructor seeds it.
     client.last_guard_book = {}
     client.last_ack_lag_ms = {}
+    client.last_sent_ts = {}
+    client.last_sent_mono = {}
     client._guard_refusal_state = {}
     return client
 
@@ -1430,7 +1306,7 @@ def _lvl(px: str, qty: str = "10") -> dict:
 
 def test_touch_from_md_takes_max_bid_and_min_ask_NOT_level_zero():
     """The SDK's book is a bare list with no documented ordering, and every sibling reader
-    (get_book_depth, sell_back, quote_from_md) already refuses to trust it. Levels are given here in
+    (sell_back, quote_from_md) already refuses to trust it. Levels are given here in
     the WRONG order on purpose: a `bids[0]`/`offers[0]` read returns 0.30/0.70 and would clear a
     crossing order at 0.55 as "behind the touch"."""
     md = {"bids": [_lvl("0.30"), _lvl("0.50"), _lvl("0.40")],
@@ -1558,6 +1434,62 @@ async def test_get_market_tick_none_on_missing_unparseable_or_error():
     assert await _tick_client({"market": {"orderPriceMinTickSize": None}}).get_market_tick("s") is None
     assert await _tick_client(RuntimeError("venue 502")).get_market_tick("s") is None
     assert await _tick_client("not-a-dict").get_market_tick("s") is None
+
+
+def _latched_reader_pair(tmp_path, monkeypatch):
+    """A maker client wired to a public reader whose route refuses with `VenueBanned` (the
+    budget's own refusal on a latched route), on real latch/budget files in `tmp_path`."""
+    from bot.core import venue_backoff, venue_budget
+    monkeypatch.setattr(venue_backoff, "LATCH_PATH", str(tmp_path / "venue_backoff.json"))
+    monkeypatch.setattr(venue_budget, "STATE_DIR", str(tmp_path))
+    reader = _tick_client(venue_budget.VenueBanned(time.time() + 60, "route 203.0.113.19 latch"))
+    client = _tick_client({"market": {"orderPriceMinTickSize": 0.001, "minimumTradeQty": "1"}})
+    client.public_reader = reader
+    return client, reader
+
+
+@pytest.mark.asyncio
+async def test_prepare_meta_read_falls_back_to_the_default_route_when_the_reader_is_latched(
+        tmp_path, monkeypatch):
+    """Incident 2026-09-29: a latched public route turned every tick into None and the run
+    refused. With the default route clear, ONE read on it reads the tick."""
+    from bot.poly_us.maker import PolyMaker
+    client, reader = _latched_reader_pair(tmp_path, monkeypatch)
+    tick, min_qty = await PolyMaker._read_book_meta(SimpleNamespace(client=client), "s")
+    assert (tick, min_qty) == (Decimal("0.001"), Decimal("1"))
+    assert reader._sdk.markets.slugs == ["s"] and client._sdk.markets.slugs == ["s"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_meta_read_never_touches_a_latched_default_route(tmp_path, monkeypatch):
+    """Both routes held ⇒ the tick stays None (the run refuses as before), zero default reads."""
+    from bot.core import venue_backoff
+    from bot.poly_us.maker import PolyMaker
+    client, _reader = _latched_reader_pair(tmp_path, monkeypatch)
+    venue_backoff.arm(venue_backoff.BAN, "error code: 1015", source="default", hold_s=60.0)
+    assert await PolyMaker._read_book_meta(SimpleNamespace(client=client), "s") == (None, None)
+    assert client._sdk.markets.slugs == []
+
+
+@pytest.mark.asyncio
+async def test_prepare_meta_read_never_touches_a_budget_banned_default_route(tmp_path, monkeypatch):
+    """The default route's BUDGET ban alone (no `venue_backoff` latch) ⇒ zero default reads."""
+    from bot.core import venue_backoff, venue_budget
+    from bot.poly_us.maker import PolyMaker
+    client, _reader = _latched_reader_pair(tmp_path, monkeypatch)
+    venue_budget.record_ban("error code: 1015", path=venue_budget.state_path(""), retry_after=10.0)
+    assert venue_backoff.read_latch(source="default") is None
+    assert await PolyMaker._read_book_meta(SimpleNamespace(client=client), "s") == (None, None)
+    assert client._sdk.markets.slugs == []
+
+
+@pytest.mark.asyncio
+async def test_a_reader_error_that_is_not_a_ban_never_falls_back(tmp_path, monkeypatch):
+    from bot.poly_us.maker import PolyMaker
+    client, reader = _latched_reader_pair(tmp_path, monkeypatch)
+    reader._sdk.markets._payload = RuntimeError("venue 502")
+    assert await PolyMaker._read_book_meta(SimpleNamespace(client=client), "s") == (None, None)
+    assert client._sdk.markets.slugs == []
 
 
 @pytest.mark.asyncio
@@ -2375,15 +2307,35 @@ def test_collector_reader_builds_the_reader_from_the_env_FILE_on_the_collector_c
     assert poly_client.collector_reader() == "reader-client"
     assert built == [{"prio": venue_budget.PRIO_OPERATOR, "source_ip": "203.0.113.45",
                       "api_key_id": "collector-key", "api_secret_key": "collector-secret",
-                      "allow_during_ban": False}]
+                      "allow_during_ban": False, "obey_venue_backoff": False}]
     assert built[0]["prio"] != venue_budget.PRIO_MAKER
 
     built.clear()
-    assert poly_client.collector_reader(allow_during_ban=True) == "reader-client"
+    assert poly_client.collector_reader(allow_during_ban=True, beside_maker=True) == "reader-client"
     assert built == [{"prio": venue_budget.PRIO_OPERATOR, "source_ip": "203.0.113.45",
                       "api_key_id": "collector-key", "api_secret_key": "collector-secret",
-                      "allow_during_ban": True}]
+                      "allow_during_ban": True, "obey_venue_backoff": False,
+                      "beside_maker": True}]
 
+
+def test_collector_reader_reads_PMB_COLLECTOR_SOURCE_IP_from_the_env_FILE(monkeypatch, tmp_path):
+    """⛔ DECISION LINE. The box's `.env.collectors` carries the process-env name
+    `PMB_COLLECTOR_SOURCE_IP`, not `POLY_SOURCE_IP`; without the alias every by-PATH reader
+    silently falls to the maker route. MUTANT: drop the alias from `_COLLECTOR_FILE_NAMES` ⇒ RED."""
+    import bot.poly_us.client as poly_client
+
+    for name in ("PMB_COLLECTOR_KEY_ID", "PMB_COLLECTOR_SECRET_KEY", "PMB_COLLECTOR_SOURCE_IP"):
+        monkeypatch.delenv(name, raising=False)
+    env = tmp_path / ".env.collectors"
+    env.write_text("POLYMARKET_US_KEY_ID=ck\nPOLYMARKET_US_SECRET_KEY=cs\n"
+                   "PMB_COLLECTOR_SOURCE_IP=203.0.113.87\n", encoding="utf-8")
+    monkeypatch.setenv("PMB_COLLECTOR_ENV_FILE", str(env))
+    built: list[dict] = []
+    monkeypatch.setattr(poly_client, "PolyUSClient",
+                        lambda **kw: built.append(kw) or "reader-client")
+    assert poly_client.collector_reader() == "reader-client"
+    assert len(built) == 1 and built[0]["source_ip"] == "203.0.113.87"
+    assert built[0]["api_key_id"] == "ck"
 
 def test_collector_reader_refuses_a_MALFORMED_env_line_instead_of_half_a_credential(
         monkeypatch, tmp_path, caplog):
@@ -2406,3 +2358,185 @@ def test_collector_reader_refuses_a_MALFORMED_env_line_instead_of_half_a_credent
     msgs = [r.getMessage() for r in caplog.records]
     assert any("line 2" in m for m in msgs), msgs
     assert not any("sec" in m or "ret" in m for m in msgs), "a credential fragment was logged"
+
+
+@pytest.mark.asyncio
+async def test_b2_sent_ts_is_stamped_after_the_guard_read_and_rides_ack_and_exception(
+        monkeypatch):
+    """B2: the send instant is taken between the crossing guard's book read and the SDK create,
+    exposed as `last_sent_ts[slug]` on the ACK path and `exc.sent_ts` on a raise."""
+    tick = [1_800_000_000.0]
+
+    def _now():
+        tick[0] += 1.0
+        return tick[0]
+
+    monkeypatch.setattr(client_mod.time, "time", _now)
+    client = _gtc_client(best_ask="0.60")
+    seen: dict[str, float] = {}
+    real_get, real_create = client._sdk.get, client._sdk.orders.create
+
+    async def _get(path, query=None):
+        seen["read"] = _now()
+        return await real_get(path, query)
+
+    async def _create(params):
+        seen["create"] = _now()
+        return await real_create(params)
+
+    client._sdk.get, client._sdk.orders.create = _get, _create
+    await client.place_limit_gtc("slug-x", 0.50, 1, "[t]", post_only=True)
+    assert seen["read"] < client.last_sent_ts["slug-x"] < seen["create"]
+
+    async def _boom(params):
+        raise ConnectionError("reset")
+
+    client._sdk.orders.create = _boom
+    with pytest.raises(ConnectionError) as ei:
+        await client.place_limit_gtc("slug-x", 0.50, 1, "[t]", post_only=True)
+    assert ei.value.sent_ts == client.last_sent_ts["slug-x"] > seen["create"]
+
+    async def _cancelled(params):
+        raise asyncio.CancelledError()
+
+    client._sdk.orders.create = _cancelled
+    with pytest.raises(asyncio.CancelledError) as ci:
+        await client.place_limit_gtc("slug-x", 0.50, 1, "[t]", post_only=True)
+    assert ci.value.sent_ts == client.last_sent_ts["slug-x"]
+
+
+# ── maker PUBLIC reads on a DEDICATED source IP [I-MAKER-PUBLIC-EGRESS] ─────────────────────────
+# 127.0.0.1 is bindable on every host (the not-local check passes); 203.0.113.x (TEST-NET-3) is not.
+
+def _maker_public_env(monkeypatch, tmp_path, *, ip="127.0.0.1", collector="203.0.113.52",
+                      maker=""):
+    import bot.poly_us.client as poly_client
+
+    for name in ("PMB_COLLECTOR_KEY_ID", "PMB_COLLECTOR_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PMB_COLLECTOR_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv("PMB_COLLECTOR_SOURCE_IP", collector)
+    monkeypatch.setenv(poly_client.MAKER_PUBLIC_ROUTE_ENV, "1")
+    monkeypatch.setenv(poly_client.MAKER_PUBLIC_SOURCE_IP_ENV, ip)
+    monkeypatch.setattr(poly_client.config, "POLY_SOURCE_IP", maker)
+    return poly_client
+
+
+def test_maker_public_three_routes_resolve_to_three_distinct_buckets(monkeypatch, tmp_path):
+    from bot.core import venue_budget
+
+    poly_client = _maker_public_env(monkeypatch, tmp_path)
+    assert poly_client.maker_public_route_problems() == []
+    routes = poly_client.maker_public_routes()
+    assert routes == {"maker": "", "maker_public": "127.0.0.1", "collector": "203.0.113.52"}
+    buckets = {venue_budget.state_path(src) for src in routes.values()}
+    assert len(buckets) == 3
+    assert venue_budget.state_path("") in buckets      # the maker's private bucket is untouched
+
+
+def test_maker_public_ip_shared_with_another_route_REFUSES(monkeypatch, tmp_path):
+    """⛔ DECISION LINES: the maker-public IP may be neither the collector's nor the maker's."""
+    poly_client = _maker_public_env(monkeypatch, tmp_path, collector="127.0.0.1")
+    assert [c for c, _ in poly_client.maker_public_route_problems()] == [
+        "maker_public_ip_is_collector"]
+    poly_client = _maker_public_env(monkeypatch, tmp_path, maker="127.0.0.1")
+    assert [c for c, _ in poly_client.maker_public_route_problems()] == [
+        "maker_public_ip_is_maker"]
+    poly_client = _maker_public_env(monkeypatch, tmp_path, ip="203.0.113.27")
+    assert [c for c, _ in poly_client.maker_public_route_problems()] == [
+        "maker_public_ip_not_local"]
+
+
+@pytest.mark.asyncio
+async def test_maker_public_canary_REFUSES_unless_all_three_egress_addresses_differ(
+        monkeypatch, tmp_path):
+    """⛔ DECISION LINE. MUTANT: drop the distinctness check ⇒ RED."""
+    poly_client = _maker_public_env(monkeypatch, tmp_path)
+    egress = {"": "203.0.113.1", "127.0.0.1": "203.0.113.9", "203.0.113.52": "203.0.113.9"}
+
+    async def _echo(source_ip):
+        return egress[source_ip]
+
+    monkeypatch.setattr(poly_client, "egress_ip", _echo)
+    _seen, problems = await poly_client.route_canary()
+    assert [c for c, _ in problems] == ["maker_public_egress_not_distinct"]
+    with pytest.raises(poly_client.MakerPublicRouteRefused):
+        await poly_client.maker_public_preflight()
+    egress["203.0.113.52"] = "203.0.113.5"
+    assert await poly_client.maker_public_preflight() == "127.0.0.1"
+
+
+@pytest.mark.asyncio
+async def test_maker_public_recovery_reader_stays_on_its_own_IP_never_the_collector(monkeypatch):
+    """⛔ NO FALLBACK in the flatten phase: a maker-public reader's ban-exempt recovery twin is
+    built on the SAME dedicated IP. MUTANT: always `collector_reader` ⇒ RED."""
+    import bot.poly_us.client as poly_client
+
+    client = _gtc_client(best_ask="0.60")
+    ordinary = _gtc_client(best_ask="0.60")
+    ordinary._source_ip = "127.0.0.1"
+    ordinary._route = poly_client.MAKER_PUBLIC_ROUTE
+    client.public_reader = ordinary
+    recovery = _gtc_client(best_ask="0.60")
+    closed = []
+
+    async def _close():
+        closed.append(True)
+
+    recovery.close = _close
+    built: list[dict] = []
+    monkeypatch.setattr(poly_client, "PolyUSClient", lambda **kw: built.append(kw) or recovery)
+    monkeypatch.setattr(poly_client, "collector_reader",
+                        lambda **kw: pytest.fail("maker-public recovery fell back to collector"))
+    async with client.recovery_public_reads():
+        await client._fetch_book("slug-x", fresh=True)
+    assert built == [{"prio": poly_client.venue_budget.PRIO_OPERATOR, "source_ip": "127.0.0.1",
+                      "allow_during_ban": True}]
+    assert [p for p, _ in recovery._sdk.reads] == ["/v1/markets/slug-x/book"]
+    assert client._sdk.reads == [] and ordinary._sdk.reads == [] and closed == [True]
+
+
+def test_maker_public_reader_REFUSES_a_blank_ip_the_maker_route():
+    import bot.poly_us.client as poly_client
+
+    with pytest.raises(ValueError):
+        poly_client.maker_public_reader("  ")
+
+
+@pytest.mark.asyncio
+async def test_maker_public_canary_REFUSES_when_a_route_egress_is_unreadable(monkeypatch, tmp_path):
+    import httpx
+
+    poly_client = _maker_public_env(monkeypatch, tmp_path)
+
+    async def _echo(source_ip):
+        if source_ip == "127.0.0.1":
+            raise httpx.ConnectError("tunnel down")
+        return {"": "203.0.113.1", "203.0.113.52": "203.0.113.3"}[source_ip]
+
+    monkeypatch.setattr(poly_client, "egress_ip", _echo)
+    _seen, problems = await poly_client.route_canary()
+    assert [c for c, _ in problems] == ["maker_public_egress_unreadable"]
+    assert "maker_public route (source 127.0.0.1)" in problems[0][1]
+    with pytest.raises(poly_client.MakerPublicRouteRefused, match="egress_unreadable"):
+        await poly_client.maker_public_preflight()
+
+
+def test_maker_public_refusals_fire_for_an_IPv6_source_however_spelled(monkeypatch, tmp_path):
+    """⛔ DECISION LINE (`_same_ip`): an IPv6 literal has many spellings, so the shared-IP
+    refusals compare ADDRESSES, not text. ::1 is bindable on every host; 2001:db8:: (the
+    documentation prefix) is not. MUTANT: compare as text ⇒ RED."""
+    poly_client = _maker_public_env(monkeypatch, tmp_path, ip="::1", collector="2001:db8::2")
+    assert poly_client.maker_public_route_problems() == []
+    poly_client = _maker_public_env(monkeypatch, tmp_path, ip="::1", collector="0:0:0:0:0:0:0:1")
+    assert [c for c, _ in poly_client.maker_public_route_problems()] == [
+        "maker_public_ip_is_collector"]
+    poly_client = _maker_public_env(monkeypatch, tmp_path, ip="::1", maker="0::1")
+    assert [c for c, _ in poly_client.maker_public_route_problems()] == [
+        "maker_public_ip_is_maker"]
+    poly_client = _maker_public_env(monkeypatch, tmp_path, ip="2001:db8::7")
+    assert [c for c, _ in poly_client.maker_public_route_problems()] == [
+        "maker_public_ip_not_local"]
+    poly_client = _maker_public_env(monkeypatch, tmp_path, ip="2001:db8::zz")
+    assert [c for c, _ in poly_client.maker_public_route_problems()] == [
+        "maker_public_ip_invalid"]

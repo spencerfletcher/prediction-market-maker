@@ -4,8 +4,8 @@ This is the SEPARATE path the SIGKILL case requires. In-process cleanup is unava
 definition, so recovery has to be something a *different* process runs: read the durable record,
 ask the venue what is actually there, and decide.
 
-THE ONE RULE INHERITED FROM `bot/runner/reconcile.py`: **cannot-verify is not flat.** A venue read
-that fails must never resolve to "nothing there, safe to start". That module's Kalshi half
+THE ONE RULE, owned by `bot/core/qty_parse.py`: **cannot-verify is not flat.** A venue read
+that fails must never resolve to "nothing there, safe to start". A former reconciler's Kalshi half
 returned `[]` on an unparsed response for a MONTH and reported "confirmed flat" every poll while
 we held positions; the whole failure was one line upstream of every guard that depended on it.
 
@@ -124,7 +124,7 @@ def test_a_venue_position_LARGER_than_we_recorded_is_unknown_exposure():
 
 def test_a_venue_position_SMALLER_than_we_recorded_is_not_unknown_exposure():
     """Settlement and partial fills shrink positions constantly. Refusing on `venue < known` would
-    be a false-positive storm — the same call `reconcile.py` makes, for the same reason."""
+    be a false-positive storm."""
     plan = assess_recovery(_state(clean_exit=False, exit_status=None,
                                   inventory={"KXA": Decimal("10")}),
                            venue_orders=[], venue_positions={"KXA": Decimal("3")})

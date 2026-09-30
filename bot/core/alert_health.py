@@ -16,7 +16,7 @@ The outcome has to be read off the STATUS, which is what `classify_delivery` doe
 WHERE THE RECORD GOES. To a plain JSON file on local disk (`logs/alert_health.json`) and to the
 process log at ERROR/CRITICAL. Deliberately not to Discord: a notifier reporting its own death
 through itself is the same fallacy as the tracker being the only witness to our own positions
-(see `bot/runner/reconcile.py`). The file is written through `bot.core.durable`, so a SIGKILL
+(see `bot/core/qty_parse.py`). The file is written through `bot.core.durable`, so a SIGKILL
 between two alerts cannot leave a half-written ledger — the record of a delivery failure has to
 outlive the process that observed it, since the whole point is that nobody was watching.
 
@@ -38,6 +38,14 @@ from typing import Any
 from bot.core import durable
 
 log = logging.getLogger(__name__)
+
+#: Published mode for the delivery ledger. ⛔ NOT `tempfile.mkstemp`'s 0600, which no
+#: `UMask=` drop-in can change (see `durable.write_bytes_durable`). opswatch READS this
+#: ledger and may run as a different user; at 0600 it reports the ledger CORRUPT
+#: ("Permission denied") over a perfectly good file — measured 2026-09-19. It records
+#: whether alerts got through, which is not private state. holds/heartbeat precedent,
+#: incident 2026-08-28.
+LEDGER_MODE = 0o644
 
 DEFAULT_PATH = durable.repo_path("logs", "alert_health.json")
 
@@ -71,6 +79,7 @@ class ChannelHealth:
     consecutive_failures: int
     total_ok: int
     total_failed: int
+    attempts_failed: int = 0
 
     @property
     def healthy(self) -> bool:
@@ -87,7 +96,7 @@ def classify_delivery(status_code: int | None, exc: BaseException | None) -> tup
 
     Fails CLOSED on ambiguity: no status and no exception means we never observed a result, and an
     unobserved delivery must not be recorded as a delivery. That is the same rule
-    `bot/runner/reconcile.py` applies to positions — cannot-verify is not "all clear" — applied to
+    `bot/core/qty_parse.py` applies to positions — cannot-verify is not "all clear" — applied to
     the notifier.
     """
     if exc is not None:
@@ -106,10 +115,17 @@ def record_delivery(
     ok: bool,
     detail: str = "",
     *,
+    alert_class: str = "",
+    final: bool = True,
     path: str | None = None,
     now: float | None = None,
 ) -> None:
     """Fold one send outcome into the durable ledger. Loud on failure, silent on success.
+
+    ⛔ `final=False` = "this ATTEMPT failed but the MESSAGE has not". It counts in
+    `attempts_failed` only. The streak and the totals are per MESSAGE, because `ALARM_STREAK`
+    means "the channel is dead": three attempts at ONE throttled critical alert are not three
+    lost alerts, and counting them as such reports a live webhook as DEAD.
 
     Read-modify-write rather than append: the ledger is a small fixed-size summary, so it can never
     become the 88 MB log file nobody rotates. The cost is that two threads posting at the same
@@ -122,17 +138,39 @@ def record_delivery(
     try:
         raw = durable.read_json_or_none(target) or {}
         channels: dict[str, Any] = dict(raw.get("channels") or {})
+        classes: dict[str, Any] = dict(raw.get("classes") or {})
         prev = channels.get(channel) or {}
-        streak = 0 if ok else int(prev.get("consecutive_failures") or 0) + 1
+        prev_streak = int(prev.get("consecutive_failures") or 0)
+        streak = prev_streak if not final else (0 if ok else prev_streak + 1)
         channels[channel] = {
             "last_ok_ts": now if ok else prev.get("last_ok_ts"),
             "last_fail_ts": prev.get("last_fail_ts") if ok else now,
             "last_error": "" if ok else (detail or "unspecified failure"),
             "consecutive_failures": streak,
-            "total_ok": int(prev.get("total_ok") or 0) + (1 if ok else 0),
-            "total_failed": int(prev.get("total_failed") or 0) + (0 if ok else 1),
+            "total_ok": int(prev.get("total_ok") or 0) + (1 if ok and final else 0),
+            "total_failed": int(prev.get("total_failed") or 0) + (0 if ok or not final else 1),
+            # Every failed ATTEMPT, retries included — the raw rate-limit pressure, kept separate
+            # so the lifetime `total_ok`/`total_failed` stay comparable across the change.
+            "attempts_failed": int(prev.get("attempts_failed") or 0) + (0 if ok else 1),
         }
-        durable.write_json_durable(target, {"updated_ts": now, "channels": channels})
+        if alert_class:
+            # Per-class totals beside the per-channel ones: "is the operator's CRITICAL traffic
+            # getting through" is a different question from "is the webhook alive", and the
+            # 2026-09-16 16:28Z halt was a CRITICAL lost inside a channel whose lifetime totals
+            # were dominated by ROUTINE log chatter.
+            prev_c = classes.get(alert_class) or {}
+            classes[alert_class] = {
+                "last_ok_ts": now if ok else prev_c.get("last_ok_ts"),
+                "last_fail_ts": prev_c.get("last_fail_ts") if ok else now,
+                "last_error": "" if ok else (detail or "unspecified failure"),
+                "total_ok": int(prev_c.get("total_ok") or 0) + (1 if ok and final else 0),
+                "total_failed": int(prev_c.get("total_failed") or 0)
+                + (0 if ok or not final else 1),
+                "attempts_failed": int(prev_c.get("attempts_failed") or 0) + (0 if ok else 1),
+            }
+        durable.write_json_durable(
+            target, {"updated_ts": now, "channels": channels, "classes": classes},
+            mode=LEDGER_MODE)
     except Exception as exc:                   # never raise into an alert caller
         log.error(f"alert_health: could not record {channel} delivery ({exc!r}) — "
                   f"alert delivery is now UNOBSERVED")
@@ -143,9 +181,9 @@ def record_delivery(
     # ⛔ ERROR, not DEBUG. This line is the entire fix for "a dead webhook is undetectable": the
     # old code's only report was below the deployed LOG_LEVEL, and (because a 404 does not raise)
     # was not even reached.
-    log.error(f"🔕 ALERT DELIVERY FAILED on '{channel}': {detail}. "
-              f"Streak={streak}. Recorded in {target}")
-    if streak >= ALARM_STREAK:
+    log.error(f"🔕 ALERT DELIVERY {'ATTEMPT FAILED' if not final else 'FAILED'} on '{channel}': "
+              f"{detail}. Streak={streak}. Recorded in {target}")
+    if final and streak >= ALARM_STREAK:
         log.critical(
             f"🔕 ALERT CHANNEL '{channel}' IS DEAD — {streak} consecutive delivery failures "
             f"({detail}). Every alert since the streak began was LOST, including any strand or "
@@ -208,6 +246,7 @@ def load_health(path: str | None = None) -> dict[str, ChannelHealth]:
             consecutive_failures=int(d.get("consecutive_failures") or 0),
             total_ok=int(d.get("total_ok") or 0),
             total_failed=int(d.get("total_failed") or 0),
+            attempts_failed=int(d.get("attempts_failed") or 0),
         )
     return out
 

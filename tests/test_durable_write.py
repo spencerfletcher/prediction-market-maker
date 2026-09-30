@@ -1,6 +1,6 @@
 """The durable-write primitive every operational rail depends on.
 
-WHY THESE TESTS ARE STRICT ABOUT fsync. `PositionTracker._save` already wrote tmp → `os.replace`,
+WHY THESE TESTS ARE STRICT ABOUT fsync. The old position-tracker save already wrote tmp → `os.replace`,
 which is ATOMIC (a reader sees the old file or the new one, never a splice) but NOT DURABLE: after
 `os.replace` returns, both the new file's bytes and the rename itself can still be sitting in the
 page cache. A power loss or a hard reset then leaves either the OLD contents or a zero-length /

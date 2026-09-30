@@ -3,8 +3,8 @@ bot/core/memguard.py
 ────────────────────
 RSS / system-memory headroom guard for the long-running money-path processes.
 
-WHY. A small box, repeated recorded OOM kills, and `bot/kalshi/maker.py` naming SIGKILL as the
-one death that ALWAYS strands live orders. The OOM killer sends SIGKILL — no handler runs, no
+WHY. A small box and repeated recorded OOM kills, and SIGKILL is the one death that ALWAYS
+strands live orders. The OOM killer sends SIGKILL — no handler runs, no
 cancel-all, no flatten, no durable write. Hazards were caught by hand before this existed; it
 exists so the next one is caught by the process instead of the kernel.
 
@@ -48,7 +48,7 @@ resource this guard protects — CLAUDE.md's scratch-file rule is a memory rule,
 It is REPORTED but never halts: the writer is usually another process, and halting a live maker
 over someone else's scratch files would be the guard causing the outage.
 
-⚠️ FAIL DIRECTION IS *OPEN*, AND THAT IS THE OPPOSITE OF `reconcile.py`'S RULE — on purpose.
+⚠️ FAIL DIRECTION IS *OPEN*, AND THAT IS THE OPPOSITE OF THE CANNOT-VERIFY RULE (`bot/core/qty_parse.py`) — on purpose.
 An unreadable POSITION is missing evidence about money, so it must read as danger. An unreadable
 `/proc/meminfo` is missing evidence about a PROXY and carries no information about memory pressure
 at all; treating it as danger would let a procfs hiccup stop a live maker. Unknown is therefore

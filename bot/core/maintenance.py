@@ -18,9 +18,9 @@ from zoneinfo import ZoneInfo
 
 #: `datetime.weekday()` — 0 = Monday, so 3 = Thursday. ⛔ NOT NIGHTLY: this gates everything below.
 MAINT_WEEKDAY = 3
-MAINT_START_LOCAL = "02:00"
-MAINT_END_LOCAL = "06:00"
-#: ⛔ A ZONE NAME, NEVER A UTC OFFSET — 06:00-10:00Z under EDT, 07:00-11:00Z under EST.
+MAINT_START_LOCAL = "06:00"
+MAINT_END_LOCAL = "08:00"
+#: ⛔ A ZONE NAME, NEVER A UTC OFFSET — 10:00-12:00Z under EDT, 11:00-13:00Z under EST.
 MAINT_TZ = "America/New_York"
 
 
@@ -45,8 +45,8 @@ def maintenance_window_for(ts: float) -> Optional[tuple[float, float]]:
     sh, sm = maint_hhmm(MAINT_START_LOCAL)
     eh, em = maint_hhmm(MAINT_END_LOCAL)
     day = local.date()
-    # ⚠️ `fold=1` on the START, as in `poly_launch._maintenance_windows`: on the spring-forward
-    # date local 02:00 does not exist, and fold=1 yields the WIDER window — guarding MORE.
+    # ⚠️ `fold=1` on the START, as in `poly_launch._maintenance_windows`: harmless at a 06:00
+    # start (the DST change is at 02:00); it guards the WIDER window should the start move back.
     w0 = datetime(day.year, day.month, day.day, sh, sm, tzinfo=zone, fold=1).timestamp()
     w1 = datetime(day.year, day.month, day.day, eh, em, tzinfo=zone).timestamp()
     return (w0, w1) if w0 <= ts <= w1 else None

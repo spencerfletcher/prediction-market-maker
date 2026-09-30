@@ -37,8 +37,8 @@ Design rules, inherited from `run_manifest` deliberately:
    through to *requiring* the operator flag. That is why a failed write is safe to swallow: the
    worst case is the v1 behaviour.
 2. **CANNOT-VERIFY IS NOT FLAT.** `None` positions is the reconciler's own rule and the bug this
-   repo shipped once (`reconcile.py` reported "confirmed flat" for a month while we held
-   positions). An unreadable venue records **NOT certified** — not certified, and not nothing:
+   repo shipped once (a reconciler reported "confirmed flat" for a month while we held
+   positions; the rule now lives in `bot/core/qty_parse.py`). An unreadable venue records **NOT certified** — not certified, and not nothing:
    "the teardown could not see the venue" is a stronger, different statement than "no teardown
    ran", and only the record can carry it.
 """
@@ -62,17 +62,38 @@ VERDICT_FLAT = "  teardown/verify: venue confirms FLAT on this run's market(s)."
 
 @dataclass(frozen=True)
 class Certification:
-    """One teardown's verdict. `certified` is the only field anything gates on."""
+    """One teardown's verdict. `certified` is the only field anything gates on.
+
+    ⛔ `end_reason` DOES NOT UPGRADE ANYTHING. It is an OPTIONAL, ADDITIVE label for HOW the run
+    reached its teardown (today: `operator_roll`, stamped only by a run that actually CONSUMED
+    its exact supervisor permit). A reader that wants a relaunchable end must still require
+    `certified` — this field narrows, never widens.
+    """
     run_id: str
     lane: str
     certified: bool
     note: str
     ts: float
     iso: str
+    end_reason: Optional[str] = None
+    # REWARD-OWN-SHARE completeness witness: the run's `unknown_sends` count and order-tape
+    # latch, stamped here because `begin_run` resets the lane record's copies. ADDITIVE: absent
+    # on rows written without them.
+    unknown_sends: Optional[int] = None
+    order_event_tape_incomplete: Optional[bool] = None
 
     def as_row(self) -> dict[str, Any]:
-        return {"run_id": self.run_id, "lane": self.lane, "certified": self.certified,
-                "note": self.note, "ts": self.ts, "iso": self.iso}
+        row: dict[str, Any] = {"run_id": self.run_id, "lane": self.lane,
+                               "certified": self.certified, "note": self.note,
+                               "ts": self.ts, "iso": self.iso}
+        if self.end_reason:
+            # ADDITIVE: absent on every ordinary row, so every existing reader is byte-unchanged.
+            row["end_reason"] = str(self.end_reason)
+        if self.unknown_sends is not None:
+            row["unknown_sends"] = int(self.unknown_sends)
+        if self.order_event_tape_incomplete is not None:
+            row["order_event_tape_incomplete"] = bool(self.order_event_tape_incomplete)
+        return row
 
 
 def decide(verdict: Optional[str],
@@ -140,7 +161,9 @@ def decide_residual(venue_pos: Optional[dict], believed: dict) -> tuple[bool, st
 
 
 def record(*, run_id: str, lane: str, certified: bool, note: str,
-           path: Optional[str] = None) -> bool:
+           path: Optional[str] = None, end_reason: Optional[str] = None,
+           unknown_sends: Optional[int] = None,
+           order_event_tape_incomplete: Optional[bool] = None) -> bool:
     """Append one certification row. Returns False (and shouts) on any I/O failure.
 
     ⚠️ NEVER RAISES. This is called from a teardown `finally` block, beside a live client and
@@ -151,7 +174,10 @@ def record(*, run_id: str, lane: str, certified: bool, note: str,
     row = Certification(
         run_id=str(run_id), lane=str(lane), certified=bool(certified), note=str(note),
         ts=now, iso=datetime.fromtimestamp(now, tz=timezone.utc)
-        .strftime("%Y-%m-%dT%H:%M:%SZ")).as_row()
+        .strftime("%Y-%m-%dT%H:%M:%SZ"),
+        end_reason=str(end_reason) if end_reason else None,
+        unknown_sends=unknown_sends,
+        order_event_tape_incomplete=order_event_tape_incomplete).as_row()
     try:
         parent = os.path.dirname(p)
         if parent:

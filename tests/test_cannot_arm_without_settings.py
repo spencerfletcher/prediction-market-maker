@@ -1,13 +1,11 @@
 """Missing private settings cannot enable live trading in this tree.
 
-Three seams gate money: `config.DRY_RUN` (the only gate on order placement), the Kalshi shim's
-`--i-understand-real-money` flag (which must AGREE with DRY_RUN or `main()` refuses), and the
-Polymarket US maker's `real` switch (off by default; the launch shim that sets it is withheld).
+Two seams gate money: `config.DRY_RUN` (the only gate on order placement) and the Polymarket US
+maker's `real` switch (off by default; the launch shim that sets it is withheld).
 """
 from pathlib import Path
 
 from bot.core import config
-from bot.kalshi import maker as kalshi_maker
 from bot.poly_us.maker import PolyMaker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,12 +23,6 @@ def test_the_env_example_ships_dry_with_placeholder_credentials():
                   if line and not line.startswith("#") and "=" in line)
     assert values["DRY_RUN"].strip().lower() == "true"
     assert values["POLYMARKET_US_KEY_ID"].startswith("your-") and values["KALSHI_API_KEY"].startswith("your-")
-
-
-def test_the_kalshi_shim_refuses_dry_run_off_without_its_flag():
-    # DRY_RUN=false from the environment alone is a hard stop, never a silent live run.
-    assert kalshi_maker._real_money_refusal(dry_run=False, flagged=False)
-    assert kalshi_maker._real_money_refusal(dry_run=True, flagged=False) is None
 
 
 def test_the_poly_maker_is_not_real_by_default():

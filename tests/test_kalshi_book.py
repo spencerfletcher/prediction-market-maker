@@ -269,51 +269,6 @@ async def test_parse_drops_captured_dust_selects_real_level():
 
 
 @pytest.mark.asyncio
-async def test_fillable_qty_at_limit():
-    # Book: yes bids {0.08:300, 0.22:333}, no bids {0.54:20, 0.56:146}.
-    # Buy NO lifts yes bids: a yes bid p is a NO offer at 1-p, takeable when 1-p<=limit
-    # i.e. p>=1-limit. Real best NO offer = 1-0.22 = 0.78.
-    c = _cache()
-    await c._handle_message(_snapshot())
-    # limit at the touch (0.78) → only the 0.22 yes bid qualifies → 333
-    assert c.fillable_qty(T, "no", 0.78) == pytest.approx(333.0)
-    # generous limit (0.92) reaches the 0.08 level too → 300+333 = 633
-    assert c.fillable_qty(T, "no", 0.92) == pytest.approx(633.0)
-    # limit BELOW the real offer (0.70 < 0.78) → nothing fillable (the phantom case)
-    assert c.fillable_qty(T, "no", 0.70) == pytest.approx(0.0)
-    # Buy YES lifts no bids: real best YES offer = 1-0.56 = 0.44.
-    assert c.fillable_qty(T, "yes", 0.44) == pytest.approx(146.0)
-    assert c.fillable_qty(T, "yes", 0.42) == pytest.approx(0.0)
-
-
-def test_fillable_qty_none_without_book():
-    # Ticker mode (no maintained book) → None so callers skip the gate.
-    c = _cache()
-    assert c.fillable_qty(T, "no", 0.50) is None
-
-
-@pytest.mark.asyncio
-async def test_divergent_from_rest_flags_stale_bid():
-    c = _cache()
-    c._orderbook_mode = True
-    await c._handle_message(_snapshot())          # WS best yes bid = 0.22
-    # REST says best yes bid 0.10 → 0.12 gap > tol → flagged (the stale-level bug)
-    flagged = c.divergent_from_rest({T: (0.10, 0.50)}, tol=0.03)
-    assert any(t[0] == T for t in flagged)
-    # WS agrees with REST → not flagged
-    assert c.divergent_from_rest({T: (0.22, 0.50)}, tol=0.03) == []
-    # EXACTLY at tolerance flags [review CONCERN, deliberate `>=`]: on a cent grid an
-    # exactly-<n> gap is common, this gates a real resnapshot, and the old float compare
-    # flagged it only when float residue happened to tip `>` — now it always flags.
-    assert any(t[0] == T for t in c.divergent_from_rest({T: (0.19, 0.50)}, tol=0.03))
-
-
-def test_divergent_from_rest_empty_in_ticker_mode():
-    c = _cache()  # _orderbook_mode False → integrity check disabled
-    assert c.divergent_from_rest({T: (0.50, 0.60)}, tol=0.03) == []
-
-
-@pytest.mark.asyncio
 async def test_resnapshot_noop_when_disconnected():
     c = _cache()
     c._orderbook_mode = True

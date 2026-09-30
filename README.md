@@ -2,7 +2,8 @@
 
 Public snapshot of a private working repo; commit history is squashed and market selection, tuning,
 and results are withheld. An asynchronous Python research and market-making engine for regulated
-prediction-market exchanges (**Polymarket US** and **Kalshi**). Built to model exact exchange
+prediction-market exchanges: one maker program for **Polymarket US**, on a shared core, beside a
+**Kalshi** venue client layer (client, feed, fees, scanner). Built to model exact exchange
 microstructures, enforce exact arithmetic, and execute safely under venue edge cases, rate limits,
 and feed degradation. This tree also carries the safety rails a real-money process needs around the
 engine, and the test harness that pins those rails.
@@ -20,20 +21,24 @@ readings are not (see `NOTICE.md`).
 
 ## Codebase at a glance
 
-- **Line count:** `44,778` lines of Python across `99` files
-- **Test suite:** `878` tests across `46` files, pure and mocked, no network (test functions
+- **Line count:** `43,576` lines of Python across `93` files
+- **Test suite:** `654` tests across `40` files, pure and mocked, no network (test functions
   found by AST at export; the pytest run collects more through parametrize — `EXPORT_REPORT.md`
   carries the run line)
 - **Dependencies:** `7` third-party libraries, built directly on `asyncio` and `websockets`
 - **Key modules:**
-  - `bot/poly_us/maker.py` — Polymarket US quoting loop, inventory, caps, teardown
+  - `bot/poly_us/maker.py` — the async engine: quoting cycle, feed ladder, teardown, recovery seams
+  - `bot/poly_us/accounting.py` — exact average-cost fill accounting, marks, maker-rebate arithmetic
+  - `bot/poly_us/quote_policy.py` — quote prices, sizing and size refusal, cap and side policy
+  - `bot/poly_us/maker_schema.py` — tape schemas, records and default tape paths
   - `bot/poly_us/client.py` — venue client; every request passes the shared budget
   - `bot/poly_us/feed.py`, `bot/poly_us/order_feed.py` — WS book feed and private order feed
-  - `bot/kalshi/maker.py` — Kalshi maker, exact-`Decimal` L2 book maintenance
+  - `bot/kalshi/` — Kalshi venue client, exact-`Decimal` L2 book feed, fees, scanner
   - `bot/core/maker_state.py` — crash-durable, per-lane state and the recovery decision
   - `bot/core/venue_budget.py`, `bot/core/venue_backoff.py` — request budget and venue-health latch
+  - `bot/core/tape_paths.py`, `bot/core/request_tape.py` — repo-anchored tape paths, per-send request tape
   - `bot/core/teardown_cert.py`, `bot/core/run_manifest.py` — append-only evidence records
-  - `bot/core/venue_close.py`, `bot/core/reconcile.py` — carried-position basis replay, position reconciliation
+  - `bot/core/venue_close.py` — carried-position basis replay
   - `bot/core/money.py` — exact `Decimal` grid arithmetic
 
 ---
@@ -42,27 +47,26 @@ readings are not (see `NOTICE.md`).
 
 Subsystem level; detail and support tags in [`CHANGES.md`](CHANGES.md).
 
-- **Shared venue request budget** — one token bucket per source address, shared across every
-  process on the host, with priority classes so a live maker's cancel is never queued behind a
-  collector's crawl. **[IMPLEMENTED] [TESTED]**
-- **Venue-health backoff latch** — a durable, advisory, fail-open latch that lets independent
-  producers hold themselves back while the venue is refusing requests, instead of retrying on
-  schedule and prolonging the outage. **[IMPLEMENTED] [TESTED]**
-- **Teardown certification** — an append-only record of whether a teardown's post-cancel venue read
-  actually verified flat, distinguishing "not certified" from "no record". **[IMPLEMENTED]**
-- **Run manifest** — the resolved launch configuration written durably at start, so it outlives
-  the process that ran it. **[IMPLEMENTED] [TESTED]**
-- **Per-lane durable state** — one per-venue state file holding several concurrent lanes; each
-  writer re-reads under an exclusive lock and replaces only its own lane. **[IMPLEMENTED]**
-- **Alert delivery records** — delivery outcomes classified from the webhook's HTTP status and
-  written to a local durable ledger, because a notifier cannot witness its own death.
-  **[IMPLEMENTED] [TESTED]**
-- **Post-exit order recovery owner** — a separate, bounded process that owns resting orders after
-  a teardown whose sweep the venue could not confirm, and closes the crash record only on a fresh
-  empty listing. The record it closes is in this tree; the owner process itself is withheld with
-  the launch tooling. **[OBSERVED]**
-- **Kalshi maker on exact `Decimal`** — the older engine's money fields are now parsed from the
-  venue's string form; the last `float` money path in the tree is gone. **[IMPLEMENTED] [TESTED]**
+- **Maker decomposition** — `bot/poly_us/maker.py` is now only the async engine; exact
+  accounting, quote policy and tape schemas moved to their own pure modules (`accounting.py`,
+  `quote_policy.py`, `maker_schema.py`), which `maker.py` re-exports for compatibility.
+  **[IMPLEMENTED]**
+- **Repo-anchored operational paths** — every maker tape path is spelled once in
+  `bot/core/tape_paths.py`, anchored to the repository root rather than the process's working
+  directory, and resolved at call time so a sandbox can redirect it. **[IMPLEMENTED]**
+- **Legacy shared-state retirement** — the old single shared state file is replaced by per-venue
+  ledgers and is not migrated; a legacy file present at start refuses the start.
+  **[IMPLEMENTED]** (the per-venue ledgers are **[TESTED]**)
+- **Import-boundary pin** — nothing under `bot/` imports `scripts.*`, at module level or inside a
+  function. **[IMPLEMENTED] [TESTED]**
+- **Request tape** — one row per HTTP send to the venue gateway, written from the budget funnel and
+  the HTTP transport; pure observability that can never fail a request. **[IMPLEMENTED]**
+- **Route-scoped ban latch** — a repeat or venue-timed limiter hit arms a shared latch for the
+  sending route, and every non-maker send on that route refuses while it stands; the pacer ramps
+  back after a ban lifts.
+  **[IMPLEMENTED]**
+- **Removed:** the dormant Kalshi maker engine, its launcher and queue tracker, and the
+  position-reconciliation module; the Kalshi venue client layer stays. **[IMPLEMENTED]**
 
 ---
 
@@ -111,6 +115,12 @@ a boundary, and residual level quantities that survived a `qty > 0` check and ma
 books. Exact grid quantization removes the class by construction. **[IMPLEMENTED] [TESTED]**
 **[OBSERVED]**
 
+**One owner per fact.** A number, a schema or a path lives in exactly one module and every other
+module imports it. The maker's money arithmetic, quote policy and tape schemas are pure modules
+beside the engine, so analytics and tests read them without importing the live async engine as a
+utility library. A pin keeps library code under `bot/` from importing the operational scripts.
+**[IMPLEMENTED]** (the `bot/` → `scripts` boundary is **[TESTED]**)
+
 **Venue behaviour pinned against captured responses.** Fixtures are the venue's real wire shapes,
 not a hand-written belief; several of the sharpest bugs were places where documented and actual
 behaviour disagreed (a post-only order documented as "rejected" that actually rests; a
@@ -158,19 +168,22 @@ rail (state files, notification delivery, the kill-switch file) with autouse fix
   pipeline and its registry values, the deployment and backup tooling, and every measurement.
   Where `ARCHITECTURE.md`, `CASE_STUDY.md` or `CHANGES.md` describe one of these, the tag says
   **[OBSERVED]**, not **[IMPLEMENTED]**.
-- **Exported without their tests:** the Polymarket US maker (`bot/poly_us/maker.py`: quoting cycle,
-  caps, teardown, feed ladder — its private suite imports the launch tooling and is withheld),
+- **Exported without their tests:** the Polymarket US maker engine (`bot/poly_us/maker.py`:
+  quoting cycle, caps, teardown, feed ladder) and its extracted primitives
+  (`bot/poly_us/accounting.py`, `bot/poly_us/quote_policy.py`, `bot/poly_us/maker_schema.py`) —
+  their private suite imports the launch tooling and is withheld —, `bot/poly_us/venue_positions.py`,
   `bot/core/venue_close.py`, `bot/core/teardown_cert.py`, `bot/core/fill_replay.py`,
-  `bot/core/poly_activities.py`, the registry loader (`bot/core/probe_config.py`), and the
-  `holds`, `tape_cache`, `tape_paths`, `archive_open`, `net_positions`, `maintenance` and
-  `feed_health` helpers in `bot/core/`. The public suite imports these modules; it does not
+  `bot/core/poly_activities.py`, `bot/core/request_tape.py`, `bot/core/spread_tape.py`, the
+  registry loader (`bot/core/probe_config.py`) and its notifier (`bot/core/probe_notify.py`), and
+  the `holds`, `tape_cache`, `tape_paths`, `archive_open`, `net_positions`, `maintenance`,
+  `redact` and `feed_health` helpers in `bot/core/`. The public suite imports these modules; it does not
   exercise their behaviour, and a claim about them carries **[IMPLEMENTED]** without **[TESTED]**.
 - **What the public suite does run:** money arithmetic, durable writes, per-lane maker state and
-  the recovery decision, position reconciliation, the run manifest, the venue budget's bucket,
-  priority and ban rules, the venue-health backoff latch, alert delivery records, heartbeat, the
-  memory guard, the Polymarket US venue client, raw WS handshake, private order feed and side
-  semantics, the operator cancel tool, the Kalshi maker's guards, P&L and quoting arithmetic, the
-  Kalshi book, fees, feeds, orders and queue tracker.
+  the recovery decision, the run manifest, the venue budget's bucket, priority and ban rules, the
+  venue-health backoff latch, alert delivery records, heartbeat, the memory guard, hot settings,
+  the Polymarket US venue client, raw WS handshake, private order feed and side semantics, the
+  operator cancel tool, the `bot/` → `scripts` import boundary, and the Kalshi client, book, fees,
+  feed, orders and scanner.
 - The counts at the top of this file are computed at export time from this tree. No number here
   describes the private suite, and a green run here validates only what is listed above.
 - Production-derived constants and defaults are WITHHELD: each carries a placeholder value chosen
@@ -182,11 +195,11 @@ rail (state files, notification delivery, the kill-switch file) with autouse fix
   every armed order TTL, halts at once when the feed goes dark, and paces requests below any
   production rate; the registry loader refuses any registry asking for more than one cell per
   second; the venue budget's ladder holds longer and admits less than production. These are
-  refusals by design, not tuning suggestions. The Kalshi shim can run only with credentials, a
-  production environment and its real-money flag, and its quoting constants are its own.
-- The Polymarket US launch tooling is withheld. The included Kalshi launcher
-  (`scripts/kalshi_live_mm.py`) can place real orders when explicitly configured and armed:
-  credentials, a production environment, a configured series and its real-money flag.
+  refusals by design, not tuning suggestions.
+- The Polymarket US launch tooling is withheld, and nothing in this tree arms order placement:
+  the dry-run setting is on by default and is the only gate on placing an order, and a
+  `PolyMaker` constructed here is neither real nor out of shadow mode. The shim that sets both is
+  withheld. **[TESTED]**
 
 ---
 
@@ -194,13 +207,14 @@ rail (state files, notification delivery, the kill-switch file) with autouse fix
 
 ```
 bot/
-  poly_us/    Polymarket US maker (quoting, inventory, caps, teardown), WS book feed,
-              private order feed, venue position reads, side semantics, venue client
-  kalshi/     Kalshi maker, exact-Decimal L2 book, queue-attribution tracker
+  poly_us/    Polymarket US maker engine; its accounting, quote-policy and schema modules;
+              WS book feed, private order feed, venue position reads, side semantics,
+              venue client
+  kalshi/     Kalshi venue client, exact-Decimal L2 book feed, fees, scanner
   core/       money, durable writes, per-lane crash state, venue budget and backoff,
-              teardown certification, run manifest, carried-position basis replay,
-              reconciliation, alert delivery records, feed health
-scripts/      the Kalshi real-money arming shim, the operator cancel tool
+              repo-anchored tape paths, request tape, teardown certification, run manifest,
+              carried-position basis replay, alert delivery records, feed health
+scripts/      the operator cancel tool
 tests/        pure, mocked, no network
 config/       probe.example.json — the registry SHAPE, placeholder values only
 
@@ -216,7 +230,7 @@ NOTICE.md         what is public, what is withheld, and why
 
 Withheld: runtime configuration (seat selection, sizing, cadence and threshold values), the
 market-selection pipeline that produces it, measurement results, and deployment tooling. Production-derived constants and defaults are withheld (`README.md` § Limitations).
-The Polymarket US launch tooling is withheld. The included Kalshi launcher can place real orders when explicitly configured and armed.
+The Polymarket US launch tooling is withheld; nothing in this tree arms order placement.
 
 This is a personal research engine built for small-scale testing behind explicit arming gates, and
 presented as a public technical artifact. `NOTICE.md` states exactly where the line falls.

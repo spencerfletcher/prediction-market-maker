@@ -10,7 +10,7 @@ Nothing here selects markets, sizes a seat or builds a slate. `manifest_slugs`/`
 read which books a run DECLARED (the manifest `slugs` column plus the hot-slate change tape) so
 `basis_chain` can find a run that started FLAT on a book; that is bookkeeping, not selection.
 
-⛔ Module constants (`DEFAULT_FILLS`, `HOT_SLATE_CHANGES`) are cwd-relative and resolved at CALL
+⛔ Module constants (`DEFAULT_FILLS`, `HOT_SLATE_CHANGES`) are repo-absolute and resolved at CALL
 time; the test sandbox (`tests/conftest.py`) redirects THIS module's binding, not only the
 scripts' re-exported copies.
 """
@@ -34,8 +34,8 @@ _ONE = Decimal(1)
 
 #: The hot-slate change tape. ⛔ Resolved at CALL time through `hot_slate_adds`' `None` default,
 #: never bound as an argument default — the test sandbox redirects module constants.
-HOT_SLATE_CHANGES = os.path.join("logs", "hot_slate_changes.csv")
-DEFAULT_FILLS = os.path.join("logs", "poly_live_mm_fills.csv")
+HOT_SLATE_CHANGES = _tape_paths.HOT_SLATE_CHANGES_CSV
+DEFAULT_FILLS = _tape_paths.FILLS_CSV
 #: `--carry` basis precision: 4dp, matching the tape's own prices and every carry this repo has
 #: declared. `derive_carries` range-checks the QUANTIZED value, because that is what ships.
 _BASIS_QUANTUM = Decimal("0.0001")
@@ -230,6 +230,33 @@ def hot_slate_adds(run_id: str, changes_path: str | None = None) -> set[str]:
                 if (row.get("run_id") == run_id and row.get("action") == "add"
                         and (row.get("slug") or "").strip()):
                     out.add(row["slug"].strip())
+    except OSError:
+        return out
+    return out
+
+
+def hot_slate_rows(run_id: str, action: str,
+                   changes_path: str | None = None) -> list[dict[str, str]]:
+    """Every `action` row this run wrote to `logs/hot_slate_changes.csv`, IN TAPE ORDER.
+
+    The maker's own record of what it did to the book set, for the reseater seam
+   : `drop` (this run took the book off the quote set — its
+    frozen launch anchor survives, `_admit_book`'s `setdefault`), `refused` (the whole file was
+    voided; `slug` names the book that caused it, or is blank on a file-level refusal), `add`
+    (the size a hot seat was first admitted at — that book's anchor).
+
+    A missing or unreadable tape is an empty list: the caller then has NO SIGNAL and must not
+    infer a drop, an anchor or a named refusal from silence.
+    """
+    path = changes_path if changes_path is not None else HOT_SLATE_CHANGES
+    out: list[dict[str, str]] = []
+    if not run_id or not os.path.exists(path):
+        return out
+    try:
+        with open(path, newline="") as fh:
+            for row in csv.DictReader(fh):
+                if row.get("run_id") == run_id and row.get("action") == action:
+                    out.append(dict(row))
     except OSError:
         return out
     return out
@@ -602,3 +629,147 @@ class DerivedCarry:
                 "anchor_run_id": self.chain.anchor_run_id,
                 "anchor_iso": self.chain.anchor_iso,
                 "chain_runs": len(self.chain.run_ids)}
+
+
+def derive_carries(*, venue: Mapping[str, Decimal],
+                   replayed: Mapping[str, "BookOut"],
+                   chains: Mapping[str, "BasisChain"],
+                   checkpoints: Mapping[str, tuple["Checkpoint", ...]] | None = None,
+                   unknown: Mapping[str, Decimal] | None = None,
+                   durable: Mapping[str, Decimal] | None = None) -> list[DerivedCarry]:
+    """Every non-flat venue position → its derived carry, or the reason it has none.
+
+    Order of judgement matters and is fail-closed at each step: a position with no durable
+    record is uncarryable whatever the tape says; a tape that disagrees with the venue on
+    QUANTITY refuses outright rather than pairing the venue's qty with the tape's basis.
+    """
+    rec = dict(durable or {})
+    unknown = unknown or {}
+    out: list[DerivedCarry] = []
+    for slug in sorted(venue):
+        qty = venue[slug]
+        if qty == _ZERO:
+            continue
+        bk = replayed.get(slug)
+        chain = chains.get(slug) or BasisChain(slug=slug, run_ids=(), seed=None, anchor="none")
+        common = dict(slug=slug, venue_qty=qty, chain=chain,
+                      checkpoints=(checkpoints or {}).get(slug, ()),
+                      durable_qty=rec.get(slug))
+        if slug in unknown:
+            out.append(DerivedCarry(
+                **common, replayed_qty=None if bk is None else bk.end_inv, basis=None,
+                n_fills=0 if bk is None else bk.fills,
+                contracts=_ZERO if bk is None else bk.contracts,
+                round_trips=0 if bk is None else bk.trips,
+                status="unknown_position",
+                detail=(f"the venue holds {_qty_str(qty)} with NO matching durable record "
+                        f"(durable says {rec.get(slug, 'nothing')!s}) — "
+                        f"`maker_state.apply_carry` never converts an `unknown_position` "
+                        f"refusal, so a carry is structurally impossible here"),
+                # ⛔ The fix text must name only REACHABLE remedies [mm-review C6]. "Take the dust
+                # shape (§5)" could never be acted on — dust classification requires a derived
+                # basis (`d.ok`) and this status has none. ⛔ …and only remedies that read the
+                # RIGHT VENUE (Poly tools only). [launch-chain audit]
+                fix=(f"confirm what is actually resting with `.venv/bin/python -m "
+                     f"scripts.poly_us_orders` (read-only, the same credentials that placed "
+                     f"the orders — never the UI alone, which a wrong-account login renders "
+                     f"blind), then flatten it by hand / with `scripts.poly_close`, or declare "
+                     f"it explicitly: --carry {slug}:{_qty_str(qty)}@<yes-space-basis>. "
+                     f"The dust shape is NOT available here: it needs a derived basis and this "
+                     f"book has none.")))
+            continue
+        if bk is None or (bk.fills == 0 and chain.seed is None):
+            out.append(DerivedCarry(
+                **common, replayed_qty=None, basis=None, n_fills=0, contracts=_ZERO,
+                round_trips=0, status="no_history",
+                detail=(f"no fills-tape history and no prior declared carry for a book the "
+                        f"venue holds at {_qty_str(qty)} — the basis is UNDERIVABLE. Absence "
+                        f"of history is NEVER a basis of 0."),
+                fix=f"declare it explicitly: --carry {slug}:{_qty_str(qty)}@<yes-space-basis>"))
+            continue
+        if bk.end_inv != qty:
+            out.append(DerivedCarry(
+                **common, replayed_qty=bk.end_inv, basis=None, n_fills=bk.fills,
+                contracts=bk.contracts, round_trips=bk.trips, status="qty_mismatch",
+                detail=(f"venue {_qty_str(qty)} vs replayed {_qty_str(bk.end_inv)} "
+                        f"(delta {_qty_str(qty - bk.end_inv)}) — an out-of-process close "
+                        f"(poly_close, a hand cross, a UI action) books to neither the tape "
+                        f"nor the durable record, or a fill never booked"),
+                fix=("reconcile by hand from venue positions + venue activities. ⛔ NEVER take "
+                     "the venue's qty with the tape's basis — that is the shape of the "
+                     "retracted tail.")))
+            continue
+        # ⛔ CHECK THE SHIPPED VALUE, NOT THE UNROUNDED ONE [mm-review C7]. `spec` emits
+        # `quantized_basis` (4dp), so a basis of 0.99995 passes an unrounded (0,1) test and then
+        # ships as `@1.0000`, which `parse_carry` refuses at the battery — one flag at a time,
+        # the loop this tool exists to end. Economically negligible; procedurally the wrong
+        # ordering, and the ordering is the whole point of a pre-check.
+        shipped = bk.avg_entry.quantize(_BASIS_QUANTUM)
+        if not (_ZERO < bk.avg_entry < _ONE) or not (_ZERO < shipped < _ONE):
+            out.append(DerivedCarry(
+                **common, replayed_qty=bk.end_inv, basis=None, n_fills=bk.fills,
+                contracts=bk.contracts, round_trips=bk.trips, status="basis_unusable",
+                detail=(f"the replayed basis {bk.avg_entry} (ships as {shipped}) is outside "
+                        f"(0,1); `parse_carry` would refuse it at the battery, one flag at a "
+                        f"time"),
+                fix=f"declare it explicitly: --carry {slug}:{_qty_str(qty)}@<yes-space-basis>"))
+            continue
+        out.append(DerivedCarry(
+            **common, replayed_qty=bk.end_inv, basis=bk.avg_entry, n_fills=bk.fills,
+            contracts=bk.contracts, round_trips=bk.trips, status="ok",
+            detail="venue and replay agree"))
+    return out
+
+
+def chain_checkpoints(slug: str, chain: BasisChain,
+                      rows: Sequence[Mapping[str, str]]) -> tuple[Checkpoint, ...]:
+    """Replay the prefix before each intermediate declaration and compare.
+
+    Delegates every walk to `price_realized` — the shipped `fill_accounting` replay —
+    so there is still exactly one replay implementation.
+    """
+    seed = {slug: chain.seed} if chain.seed is not None else {}
+    out: list[Checkpoint] = []
+    for run_id, iso, ts, qty, basis in chain.declarations:
+        prefix = [r for r in rows
+                  if float(dec_or_none(r.get("ts")) or 0) < ts]
+        got = price_realized(prefix, seed).get(slug)
+        out.append(Checkpoint(run_id=run_id, iso=iso, ts=ts,
+                              declared_qty=qty, declared_basis=basis,
+                              replayed_qty=_ZERO if got is None else got.end_inv,
+                              replayed_basis=_ZERO if got is None else got.avg_entry))
+    return tuple(out)
+
+
+def derive_one(slug: str, venue_qty: Decimal, *,
+               man_rows: Sequence[Mapping[str, str]],
+               fill_rows: Sequence[Mapping[str, str]],
+               unparseable: list[str] | None = None,
+               unknown: Mapping[str, Decimal] | None = None,
+               durable: Mapping[str, Decimal] | None = None) -> "DerivedCarry | None":
+    """ONE book's derivation — THE PRODUCER WALK, and the only copy of it.
+
+    `poly_night`'s derive phase, `poly_launch`'s plan-carry re-validation and their fixtures all
+    call THIS: chain anchor → time-window rows → `price_realized` → `chain_checkpoints` →
+    `derive_carries`. Extracted 2026-09-16 because a second walk had
+    started to appear in the launcher, and `venue_close.replay_run_fills` — the other replay in
+    this repo — is deliberately a DIFFERENT one (a manifest-anchored, single-run window), so a
+    launcher that re-derived through it would disagree with the plan's own producer on exactly
+    the multi-run carried book this rail exists for.
+
+    `None` only for a flat book (`derive_carries` skips a zero position, and so does this).
+    `unparseable` accumulates the rows that cannot be placed in time, exactly as the caller's
+    own loop did — the caller decides what an unplaceable row means.
+    """
+    if venue_qty == _ZERO:
+        return None
+    chain = basis_chain(slug, man_rows)
+    mine = chain_rows(slug, chain, fill_rows, unparseable=unparseable)
+    seed = {slug: chain.seed} if chain.seed is not None else {}
+    got = price_realized(mine, seed).get(slug)
+    out = derive_carries(venue={slug: venue_qty},
+                         replayed={} if got is None else {slug: got},
+                         chains={slug: chain},
+                         checkpoints={slug: chain_checkpoints(slug, chain, mine)},
+                         unknown=unknown, durable=durable)
+    return out[0] if out else None

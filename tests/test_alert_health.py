@@ -57,7 +57,7 @@ def test_an_exception_is_a_FAILED_delivery():
 
 
 def test_no_status_and_no_exception_is_a_FAILED_delivery_not_a_success():
-    """CANNOT-VERIFY is not delivery. Same discipline as reconcile.py's cannot-verify-is-not-flat:
+    """CANNOT-VERIFY is not delivery. Same discipline as `bot/core/qty_parse.py`'s cannot-verify-is-not-flat:
     if we did not observe a success we must not record one."""
     ok, detail = alert_health.classify_delivery(None, None)
     assert ok is False
@@ -193,7 +193,7 @@ def test_alerts_execute_quietly_records_a_204_as_a_success(tmp_path, monkeypatch
     p = tmp_path / "alert_health.json"
     monkeypatch.setattr(alert_health, "DEFAULT_PATH", str(p))
 
-    class LiveWebhook:
+    class LiveWebhook(alerts.DiscordWebhook):    # typed sender; only the transport is stubbed
         def execute(self):
             class R:
                 status_code = 204
@@ -236,3 +236,24 @@ def test_alerts_pushover_post_records_its_outcome(tmp_path, monkeypatch):
     health = alert_health.load_health(str(p))
     assert "pushover" in health, "the send outcome was not recorded at all"
     assert health["pushover"].healthy is False
+
+
+def test_the_delivery_ledger_is_readable_by_another_user(tmp_path, monkeypatch):
+    """0o644, not mkstemp's 0600 — the holds/heartbeat precedent (incident 2026-08-28).
+
+    ⛔ MEASURED 2026-09-19, and it is the rail lying about ITSELF that makes this matter: the
+    ledger is written by the unit's account and read by opswatch, which may run as another
+    user. At 0600 opswatch reported "alert-delivery ledger is CORRUPT (Permission denied)" over
+    a perfectly good file — i.e. the alerting rail declared itself broken because of a mode.
+    ⛔ A `UMask=` drop-in CANNOT fix this: `tempfile.mkstemp` creates 0600 regardless of umask
+    (`durable.write_bytes_durable`), which is why the mode is passed explicitly.
+    """
+    import os
+    import stat
+
+    target = tmp_path / "alert_health.json"
+    monkeypatch.setattr(alert_health, "HEALTH_FILE", str(target), raising=False)
+    alert_health.record_delivery("discord", True, "ok", path=str(target))
+    assert target.exists(), "the ledger was not written"
+    mode = stat.S_IMODE(os.stat(target).st_mode)
+    assert mode == alert_health.LEDGER_MODE == 0o644, oct(mode)

@@ -6,15 +6,12 @@ Core console + file logging infrastructure shared by every module.
 Provides:
   - get_logger(name) — coloured-stdout + bot.log file handler + WARNING/ERROR
     Discord webhook handler
-  - print_scan_summary() — end-of-scan banner
 
 Discord push embeds (alert-style) live in bot/alerts.py.
 Structured arb/trade file logs (trades.log, dry_arb.log, current_arbs.log,
 arbs.log) live in bot/arb_logs.py.
 """
 import logging
-import os
-import re
 import sys
 import time
 from datetime import datetime
@@ -34,7 +31,6 @@ from bot.core import config
 # ANSI colour codes
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
-_GREEN = "\033[32m"
 _YELLOW = "\033[33m"
 _RED = "\033[31m"
 _CYAN = "\033[36m"
@@ -102,8 +98,19 @@ class _DiscordWebhookHandler(logging.Handler):
             # import would close a cycle through this module's own logger.
             from bot.core.alerts import (_DISCORD_TIMEOUT_S, DiscordEmbed, DiscordWebhook,
                                          _dispatch)
+            # ⛔ ONLY WARNING IS COALESCED. WARNING is the firehose (cancel refusals,
+            # venue-budget warnings) that spent the whole webhook budget on 2026-09-14/16, and it
+            # repeats. ERROR does not: `maker._verify_mismatch` (belief-vs-venue) and the halt
+            # reason are distinct ERRORs, and thinning them would DROP the second one whenever any
+            # other ERROR posted in the last `ROUTINE_MIN_INTERVAL_S`. Only a `logging.CRITICAL`
+            # record is retried — ERROR still posts once, every time.
+            from bot.core.alerts import CRITICAL, ROUTINE
             webhook = DiscordWebhook(url=config.DISCORD_WEBHOOK_URL,
-                                     timeout=_DISCORD_TIMEOUT_S)
+                                     timeout=_DISCORD_TIMEOUT_S,
+                                     caller=f"logger:{record.levelname}",
+                                     alert_class=(CRITICAL if record.levelno >= logging.CRITICAL
+                                                  else ROUTINE),
+                                     coalesce=record.levelno < logging.ERROR)
             embed = DiscordEmbed(
                 title=f"⚠️ Bot Alert: {record.levelname}",
                 description=f"```\n{msg}\n```",
@@ -130,7 +137,7 @@ def get_logger(name: str) -> logging.Logger:
 
         # No file handler: every record already goes to stdout, which systemd captures to
         # logs/bot.stdout.log. A separate bot.log was pure double-logging (and landed in the
-        # repo root). Console + Discord only here; get_file_logger files are separate.
+        # repo root). Console + Discord only here.
 
         # Never attach the Discord webhook handler under pytest — otherwise tests
         # that exercise error/warning paths would fire real alerts to the channel.
@@ -142,56 +149,3 @@ def get_logger(name: str) -> logging.Logger:
 
     log.setLevel(getattr(logging, config.LOG_LEVEL, logging.INFO))
     return log
-
-
-_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
-
-
-class _StripAnsiFormatter(logging.Formatter):
-    """File formatter that strips ANSI colour codes (console-only escapes)."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        return _ANSI_RE.sub("", super().format(record))
-
-
-def get_file_logger(name: str, filename: str) -> logging.Logger:
-    """Return a logger that writes ONLY to logs/<filename> — no console, no Discord.
-
-    Used for high-frequency diagnostics (e.g. Kalshi TIGHTEST) that would flood
-    the console during a live game. propagate=False keeps it off the root/console
-    handlers; ANSI colour codes from the call site are stripped for clean files.
-    """
-    log = logging.getLogger(name)
-    if not log.handlers:
-        os.makedirs("logs", exist_ok=True)
-        # delay=True: the file is opened on the FIRST RECORD, not at import. These loggers are
-        # module-level singletons (`bot/runner/common.py`), so without it merely importing the
-        # runner creates three files in `logs/` — the LIVE tape tree on the box, and a tree the
-        # test suite must not touch at all.
-        handler = logging.FileHandler(os.path.join("logs", filename), encoding="utf-8",
-                                      delay=True)
-        handler.setFormatter(
-            _StripAnsiFormatter("%(asctime)s %(levelname)-8s — %(message)s")
-        )
-        log.addHandler(handler)
-        log.propagate = False
-    log.setLevel(logging.INFO)
-    return log
-
-
-def print_scan_summary(
-    scan_num: int,
-    markets_found: int,
-    opps_found: int,
-    trades_executed: int,
-) -> None:
-    """Print a concise banner at the end of each scan cycle."""
-    status = (
-        f"{_GREEN}✅ {trades_executed} trade(s) executed{_RESET}"
-        if trades_executed
-        else f"{_GREY}— no arb found{_RESET}"
-    )
-    print(
-        f"\n{_BOLD}─── Scan #{scan_num:04d} ───{_RESET}  "
-        f"markets={markets_found}  opportunities={opps_found}  {status}\n"
-    )

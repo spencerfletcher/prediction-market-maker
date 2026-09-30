@@ -133,17 +133,6 @@ def test_kalshi_order_filled_recognizes_executed():
                    "remaining_count_fp": "2.00"}}) is False
 
 
-def test_kalshi_filled_qty_reads_partial():
-    """IOC can partial-fill — size the Poly leg to the real fill, not the request."""
-    from bot.kalshi.client import kalshi_filled_qty
-    assert kalshi_filled_qty(
-        {"order": {"status": "executed", "fill_count_fp": "8.00",
-                   "remaining_count_fp": "4.00"}}) == 8.0
-    assert kalshi_filled_qty(
-        {"order": {"status": "canceled", "fill_count_fp": "0.00"}}) == 0.0
-    assert kalshi_filled_qty(None) == 0.0
-
-
 @pytest.mark.asyncio
 async def test_create_order_no_side_maps_to_ask_at_the_complement(client):
     """A NO order must become `ask` at the COMPLEMENT (1-n) — V2 is YES-only and has no

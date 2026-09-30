@@ -15,8 +15,11 @@ interpreted here.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
+import socket
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -24,9 +27,11 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from typing import Optional, Sequence
 
+import httpx
 from polymarket_us import AsyncPolymarketUS
 
 from bot.core import config
+from bot.core import request_tape
 from bot.core import venue_backoff
 from bot.core import venue_budget
 from bot.core.money import complement, from_float, parse_wire
@@ -312,112 +317,174 @@ def order_filled_qty(resp: Optional[dict]) -> float:
     return best
 
 
-# The venue's four order intents, mapped to which POSITION each one concerns — NOT which side it
-# ends up on. Poly's names are {verb}_{POSITION} with the verb acting ON the position, so
-# `SELL_SHORT` DISPOSES of a short and ends up long while still concerning the SHORT position; the
-# caller's `is_short` means the position, so the position reading is the one the guard needs. An
-# UNRECOGNISED value must read as no-information, never silently as long. Source: the SDK's
-# OrderIntent Literal (polymarket_us/types/orders.py).
-_INTENT_IS_SHORT: dict[str, bool] = {
-    "ORDER_INTENT_BUY_LONG": False,
-    "ORDER_INTENT_SELL_LONG": False,
-    "ORDER_INTENT_BUY_SHORT": True,
-    "ORDER_INTENT_SELL_SHORT": True,
-}
-# `poly_avg_fill_cost` prices OPENING legs. A disposal has no defined value under its contract
-# ("cost per share of the side we bought"), so it is refused rather than silently priced.
-_OPENING_INTENTS = frozenset({"ORDER_INTENT_BUY_LONG", "ORDER_INTENT_BUY_SHORT"})
+SOURCE_KEEPALIVE_EXPIRY_S = 120.0
+SOURCE_POOL_MAX_CONNECTIONS = 8
+SOURCE_POOL_MAX_KEEPALIVE = 4
 
 
-def poly_avg_fill_cost(resp: Optional[dict], *, is_short: bool) -> Optional[float]:
-    """ACTUAL fee-inclusive cost per share from a Poly create, or None if unreadable.
+class TapedTransport(httpx.AsyncBaseTransport):
+    """A pass-through httpx transport that tapes every send (`bot/core/request_tape.py`).
 
-    ⛔ `is_short` COMES FROM THE CALLER'S TOKEN, NOT FROM THE VENUE'S `intent` FIELD. `avgPx` is in
-    YES space for both short intents, so a short's cost is the cost of the NO side,
-    `(1 − avgPx) + fee`. A MISSING `intent` would resolve to the long formula, and below yes 0.5
-    that flips the booked flatten loss NEGATIVE, which `bot/core/safety.py` clamps to $0.00 — a real
-    loss, invisible to both caps. `intent` CAN be absent (the SDK's `Order` is `total=False`, and
-    the one captured real create-response omits it on the max-cum execution this reads).
-
-    When the venue DOES send a RECOGNISED `intent` that contradicts the caller, return None (CANNOT
-    READ) rather than guess. ⚠️ `is_short` is REQUIRED, deliberately — an omission at a short call
-    site must be a TypeError rather than a silently mirrored price.
-
-    Poly reports both halves, so the Θ·p·(1−p) model isn't needed here: `avgPx` (the real VWAP) and
-    `commissionNotionalTotalCollected` (the real commission, for the ORDER). [VERIFIED on the real
-    2026-07-15 fill: 255 @ 0.0090, commission <n> → 0.009549/share.] Reads the MAX-cumQuantity
-    execution, not executions[0] — that one LIES.
-
-    None = CANNOT READ; the caller falls back explicitly. Never 0.0 (that would book a free fill).
+    ⛔ IT DELEGATES AND NOTHING ELSE: no retry, no header edit, no extra request, no socket probe.
+    The real transport does the work; this records WHEN the send left, what came back, and which
+    connection carried it. The Cloudflare response headers of a 2xx are visible ONLY here — the
+    budget funnel one layer up sees the SDK's parsed JSON.
     """
-    if not isinstance(resp, dict):
-        return None
-    best_cum, best = 0.0, None
-    for ex in resp.get("executions", []) or []:
-        order = ex.get("order", {}) if isinstance(ex, dict) else {}
+
+    #: `id()`s of network streams we have already taped a send on, so an unseen one is a NEW
+    #: connection. Bounded by the pool itself; cleared wholesale at the cap.
+    # ponytail: id() is recycled after GC, so a long-dead connection's id can read as "reuse".
+    # The pool counts on the same row are the cross-check; a real connection handle would need
+    # httpcore internals we are deliberately not reaching into.
+    _SEEN_CAP = 64
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+        self._seen: set[int] = set()
+        #: One id per transport — i.e. per httpx client and per connection POOL. It is what tells
+        #: "a long-lived pool whose connections expire" apart from "code that builds a fresh client
+        #: every pass", and it is the key every idle/inter-request gap must be grouped by.
+        self.instance_id: str = uuid.uuid4().hex[:12]
+
+    def _pool_counts(self) -> tuple[str, str]:
+        """(total, idle) connections in httpcore's pool. In-memory attributes only — no I/O.
+        Private API, so anything unexpected reads as blank rather than raising on the hot path."""
         try:
-            cum = float(order.get("cumQuantity") or 0)
-        except (TypeError, ValueError):
-            continue
-        if cum <= 0 or cum < best_cum:
-            continue
-        px = _amount_to_float(order.get("avgPx"))
-        comm = _amount_to_float(order.get("commissionNotionalTotalCollected"))
-        if px is None or comm is None:
-            continue
-        # ⛔ `avgPx` IS IN YES SPACE EVEN FOR A SHORT INTENT — a short's cost is `(1 − avgPx) + fee`,
-        # not `avgPx + fee` [PROVEN on three real fills 2026-07-28,
-        # the private design notes].
-        # The value returned is the per-share cost OF THE SIDE WE BOUGHT, in that side's own space.
-        # The venue's own `intent`, when present, must AGREE with the caller: guessing past a
-        # contradiction books a real position at a mirrored price.
-        # WHITELIST, not a suffix test — an unrecognised intent is NO INFORMATION (a suffix test
-        # would make every short fill refuse on a proto3 zero value).
-        intent = order.get("intent") or ""
-        venue_short = _INTENT_IS_SHORT.get(intent)
-        if venue_short is not None and venue_short != is_short:
-            log.error(
-                f"poly_avg_fill_cost: caller says is_short={is_short} but the venue reports "
-                f"{intent!r} — refusing to price this fill. CANNOT READ, not a guess.")
-            return None
-        if intent and venue_short is None:
-            log.warning(
-                f"poly_avg_fill_cost: unrecognised intent {intent!r} — treating as NO INFORMATION "
-                f"and trusting the caller's is_short={is_short}, not as a contradiction.")
-        # A DISPOSAL is refused, not priced. This function's contract is "cost per share of the side
-        # we BOUGHT"; a disposal has no defined value under it, and every caller reaches here from a
-        # BUY-only path (`place_limit_fok` sends BUY_LONG/BUY_SHORT exclusively), so a `SELL_*`
-        # intent IS a contradiction.
-        # RECOGNISED and non-opening. An unrecognised intent is no-information (handled above) and
-        # must not be read as a disposal.
-        if intent in _INTENT_IS_SHORT and intent not in _OPENING_INTENTS:
-            log.error(
-                f"poly_avg_fill_cost: {intent!r} is a DISPOSAL, but this prices opening legs only. "
-                f"Refusing rather than returning proceeds under a cost-shaped name.")
-            return None
-        fee = comm / cum
-        best_cum, best = cum, ((1.0 - px) + fee) if is_short else (px + fee)
-    return best
+            conns = list(self._inner._pool.connections)      # type: ignore[attr-defined]
+            return str(len(conns)), str(sum(1 for c in conns if c.is_idle()))
+        except (AttributeError, TypeError):
+            return "", ""
+
+    def _conn_of(self, response: httpx.Response) -> tuple[str, str]:
+        stream = response.extensions.get("network_stream")
+        if stream is None:
+            return "", ""
+        ident = id(stream)
+        event = "reuse" if ident in self._seen else "new"
+        if len(self._seen) >= self._SEEN_CAP:
+            self._seen.clear()
+        self._seen.add(ident)
+        return str(ident), event
+
+    @staticmethod
+    def _trace_fields(marks: dict[str, float]) -> dict[str, str]:
+        """`connect_tcp`/`start_tls` started→complete spans, as tape columns. A started mark with
+        no complete (the connection failed) still reports the attempt with a blank duration —
+        that is precisely the row we want when Cloudflare drops us at connect time."""
+        out = {"tcp_connect": "0", "tcp_connect_ms": "", "tls_start": "0", "tls_ms": ""}
+        for event, flag, span in (("connect_tcp", "tcp_connect", "tcp_connect_ms"),
+                                  ("start_tls", "tls_start", "tls_ms")):
+            t0 = marks.get(f"{event}.started")
+            if t0 is None:
+                continue
+            out[flag] = "1"
+            t1 = marks.get(f"{event}.complete")
+            if t1 is not None:
+                out[span] = f"{(t1 - t0) * 1000.0:.3f}"
+        return out
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        # ⛔ CONNECTION ESTABLISHMENT, OBSERVED. httpcore emits `connect_tcp` and `start_tls`
+        # through its PUBLIC `trace` extension (`httpcore/_trace.py`, `_async/connection.py`), so
+        # "did this request open a connection?" is a fact here, not an inference from stream ids.
+        # Only those two events are kept — recording every trace event would tape the whole
+        # request/response state machine for nothing. The callback must be async on the async
+        # path, and it can never raise into httpcore: a telemetry error is not a failed request.
+        marks: dict[str, float] = {}
+
+        async def _trace(name: str, info: dict) -> None:
+            try:
+                if "connect_tcp" in name or "start_tls" in name:
+                    marks[name.split(".", 1)[-1]] = time.perf_counter()
+            except Exception:              # noqa: BLE001 — telemetry never costs a request
+                pass
+
+        try:
+            request.extensions = {**request.extensions, "trace": _trace}
+        except Exception:                  # noqa: BLE001 — telemetry never costs a request
+            pass
+        send_wall, send_mono = time.time(), time.perf_counter()
+        try:
+            response = await self._inner.handle_async_request(request)
+        except BaseException as exc:
+            # ⛔ THE TAPE MAY NEVER REPLACE THE VENUE'S EXCEPTION.
+            # `_budgeted` classifies THIS exception one layer up: a raise from the tape here would
+            # arrive at `is_cf_ban` as the wrong object, the ban ladder would stay disarmed, and we
+            # would keep hammering Cloudflare through a live block.
+            try:
+                pool_total, pool_idle = self._pool_counts()
+                request_tape.record_send(
+                    url=str(request.url), send_wall=send_wall, send_mono=send_mono,
+                    resp_wall=time.time(), status=None, headers=None, http_version="",
+                    conn_id="", conn_event="", client_instance_id=self.instance_id,
+                    pool_total=pool_total, pool_idle=pool_idle,
+                    error=type(exc).__name__, **self._trace_fields(marks))
+            except Exception:                  # noqa: BLE001 — telemetry never costs a request
+                pass
+            raise
+        # ⛔ SAME RULE ON THE SUCCESS PATH. The venue has already ACCEPTED whatever this was; a
+        # raise from the tape would surface to `place_limit_gtc` as a failed send for an order that
+        # is now resting, i.e. an untracked position.
+        try:
+            conn_id, conn_event = self._conn_of(response)
+            pool_total, pool_idle = self._pool_counts()
+            version = response.extensions.get("http_version", b"")
+            request_tape.record_send(
+                url=str(request.url), send_wall=send_wall, send_mono=send_mono,
+                resp_wall=time.time(), status=response.status_code, headers=response.headers,
+                http_version=version.decode() if isinstance(version, bytes) else str(version),
+                conn_id=conn_id, conn_event=conn_event, client_instance_id=self.instance_id,
+                pool_total=pool_total, pool_idle=pool_idle, **self._trace_fields(marks))
+        except Exception:                      # noqa: BLE001 — telemetry never costs a request
+            pass
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
-def bind_source_ip(sdk: object, source_ip: str) -> None:
-    """Bind this SDK instance's HTTP transport to `source_ip` (blank = the default route).
+def configure_http_client(sdk: object, source_ip: str) -> None:
+    """Give this SDK instance our own `httpx.AsyncClient`: the request tape on every host, and —
+    only when `source_ip` is non-blank — a local bind to that address plus the tuned pool.
 
     ⛔ THE VENUE'S LIMITS ARE PER KEY AND PER SOURCE IP, so which address a request leaves from is
     a budget decision, not a networking detail (the private design notes § Second IP for collectors). The SDK
     builds its own `httpx.AsyncClient` in its constructor and takes no transport argument, so the
     bound client REPLACES it — before any request has been issued, so there is no connection pool
     to drain. `local_address` is httpx's spelling of the local bind; the SDK is httpx, not aiohttp.
+
+    ⛔ THE UNBOUND HOST KEEPS HTTPX'S DEFAULT POOL, deliberately: connection/TLS establishment
+    frequency is a SUSPECTED CAUSE of the Cloudflare bans, so the telemetry must first record the
+    pool behaviour we have, not the one we are considering. Making the tuned constants apply on
+    every route is a separate, separately timed change.
     """
-    if not source_ip:
-        return
-    import asyncio
-    import httpx
     timeout = getattr(sdk, "timeout", 30.0)
     previous = getattr(sdk, "_http", None)
+    if source_ip:
+        # HYPOTHESIS, not a root cause: tcpdump 2026-09-16 23:24–23:39Z saw 7 SYNs for 13 granted
+        # requests — httpx's 5 s default keepalive expiry re-handshakes every sporadic maker public
+        # read, and tonight's bans hit QUIET minutes (7–11 req/min, ~6 s apart) while busy pooled
+        # minutes (46 req/min) passed; whether Cloudflare rate-limits TLS connection creation is
+        # UNKNOWN — this pool is the measured test (read: SYNs per granted request, next capture).
+        inner: httpx.AsyncBaseTransport = httpx.AsyncHTTPTransport(
+            local_address=source_ip,
+            limits=httpx.Limits(
+                max_connections=SOURCE_POOL_MAX_CONNECTIONS,
+                max_keepalive_connections=SOURCE_POOL_MAX_KEEPALIVE,
+                keepalive_expiry=SOURCE_KEEPALIVE_EXPIRY_S,
+            ),
+        )
+    else:
+        # httpx defaults — identical to what `AsyncClient` would have built, with ONE difference
+        #: passing `transport=` at all disables httpx's
+        # env-proxy mounts (`_client.py`: `allow_env_proxies = trust_env and transport is None`),
+        # so this route is now proxy-blind. Verified 2026-09-18 that neither host sets *_PROXY in
+        # its login env, systemd manager env, /etc/environment or any unit, so this is inert today.
+        # ⛔ Setting HTTPS_PROXY for a unit would silently NOT take effect on this route.
+        inner = httpx.AsyncHTTPTransport()
     sdk._http = httpx.AsyncClient(                     # type: ignore[attr-defined]
         timeout=timeout,
-        transport=httpx.AsyncHTTPTransport(local_address=source_ip),
+        transport=TapedTransport(inner),
     )
     if isinstance(previous, httpx.AsyncClient):
         # It has issued nothing (we replace it in the constructor), so there is no pool to drain —
@@ -462,6 +529,17 @@ def _reader_of(obj: object) -> Optional["PolyUSClient"]:
     reader = (active[2] if active is not None and active[0] is asyncio.current_task()
               and active[1] is obj else getattr(obj, "public_reader", None))
     return reader if reader is not None and reader is not obj else None
+
+
+def _unwrap_market(resp: object) -> Optional[dict]:
+    """A `markets.retrieve_by_slug` body unwrapped from its `{"market": {...}}` envelope, or None."""
+    md = resp.get("market", resp) if isinstance(resp, dict) else None
+    return md if isinstance(md, dict) else None
+
+
+def _route_of(client: object) -> str:
+    """The budget/latch route label a client's requests go out on."""
+    return venue_budget.source_label(getattr(client, "_source_ip", "") or "")
 
 
 class PolyUSClient:
@@ -528,6 +606,14 @@ class PolyUSClient:
         #: the span). Written only when an ack ARRIVED; a raise leaves the previous value, and
         #: the maker pops it, so an unacked send tapes blank. It decides NOTHING.
         self.last_ack_lag_ms: dict[str, float] = {}
+        #: TAPE-ONLY [B2, ]: per slug, the wall instant (`time.time()`) taken
+        #: immediately before the LAST GTC `orders.create` send — after the crossing guard's book
+        #: read. Read by the maker on the ACK path only; a create that RAISES carries the same
+        #: instant as `exc.sent_ts`. It decides NOTHING.
+        self.last_sent_ts: dict[str, float] = {}
+        #: TAPE-ONLY [S0, ]: the `time.monotonic()` twin of `last_sent_ts`,
+        #: same instant. Seeds `RestingOrder.sent_mono`; it decides NOTHING.
+        self.last_sent_mono: dict[str, float] = {}
         #: ALERT-LEVEL STATE ONLY: (slug, side) → (first_refusal_ts, count) for the crossing
         #: guard. It gates the LOG LEVEL of a refusal and nothing else.
         self._guard_refusal_state: dict[tuple[str, str], tuple[float, int]] = {}
@@ -545,12 +631,15 @@ class PolyUSClient:
             secret_key=_secret or None,
         )
         self._source_ip = config.POLY_SOURCE_IP if source_ip is None else str(source_ip).strip()
-        bind_source_ip(self._sdk, self._source_ip)
+        configure_http_client(self._sdk, self._source_ip)
         log.info(f"poly_us: source address {self._source_ip or 'default'}")
         # ⛔ THE ONE METERING POINT FOR THE WHOLE TREE. It wraps the SDK's `_request`, so it also
         # covers the producers that page `client._sdk.markets.list` directly. WS is untouched.
         venue_budget.install(self._sdk, prio=_prio_from_env(prio), beside_maker=beside_maker,
                              source_ip=self._source_ip, allow_during_ban=allow_during_ban)
+        # The pacing receipt, so a oneshot collector leaves one in its journal too — a host
+        # running at a non-default burst must never look identical to one that is not.
+        log.info(venue_budget.effective_pacing(self._source_ip))
         log.info("Polymarket US client initialized")
         if self._dry_run:
             log.info("DRY RUN mode enabled — no real orders will be placed")
@@ -564,7 +653,11 @@ class PolyUSClient:
         if self.public_reader is None:
             yield
             return
-        reader = collector_reader(allow_during_ban=True)
+        # ⛔ SAME ROUTE AS THE ORDINARY READER: a maker-public reader recovers on its own IP,
+        # never the collector's [I-MAKER-PUBLIC-EGRESS].
+        reader = (maker_public_reader(self.public_reader._source_ip, allow_during_ban=True)
+                  if getattr(self.public_reader, "_route", "") == MAKER_PUBLIC_ROUTE
+                  else collector_reader(allow_during_ban=True))
         if reader is None:
             yield
             return
@@ -586,7 +679,8 @@ class PolyUSClient:
         # `getattr`, not attribute access: the suite exercises parsing via `__new__`, which never
         # runs `__init__`, and defaulting to False there is the maker-path (SAFE) behaviour.
         if getattr(self, "_obey_venue_backoff", False):
-            venue_backoff.raise_if_active()
+            venue_backoff.raise_if_active(source=venue_budget.source_label(
+                getattr(self, "_source_ip", "")))
 
     async def get_usdc_balance(self, force_real: bool = False) -> float:
         """Return free-to-trade USD balance (buyingPower). -1.0 on error.
@@ -661,11 +755,45 @@ class PolyUSClient:
         half falls back to the documented `MIN_TRADE_QTY` and says so per book, so an unreadable
         minimum only makes the dust rail conservative. `Decimal` parsed from `str()`.
         """
-        md = await self._market_payload(slug)
+        reader = _reader_of(self)
+        if reader is None:
+            md = await self._market_payload(slug)
+        else:
+            try:
+                md = _unwrap_market(await reader._sdk.markets.retrieve_by_slug(slug))
+            except venue_budget.VenueBanned as exc:
+                # ⛔ THE READER'S ROUTE IS LATCHED/BANNED [incident 2026-09-29]: ONE budgeted read
+                # on this client's own route, never a retry, never a default tick.
+                log.warning(f"PolyUSClient.get_market_meta({slug}): route={_route_of(reader)} "
+                            f"{type(exc).__name__}: {safe_exc(exc)} — trying route "
+                            f"{_route_of(self)} once")
+                md = await self._own_route_market_payload(slug)
+            except Exception as exc:
+                log.warning(f"PolyUSClient.get_market_meta({slug}): route={_route_of(reader)} "
+                            f"{type(exc).__name__}: {safe_exc(exc)}")
+                md = None
         if md is None:
             return None, None
         return _decimal_or_none(md.get("orderPriceMinTickSize")), \
             _decimal_or_none(md.get("minimumTradeQty"))
+
+    async def _own_route_market_payload(self, slug: str) -> Optional[dict]:
+        """`get_market_meta`'s fallback: ONE read on this client's own route, or None. NOT
+        attempted while that route is latched (`venue_backoff`) or budget-banned — the caller
+        then refuses exactly as it would on an unreadable tick."""
+        route = _route_of(self)
+        if (venue_backoff.read_latch(source=route) is not None
+                or venue_budget.ban_active(
+                    path=venue_budget.state_path(getattr(self, "_source_ip", ""))) is not None):
+            log.warning(f"PolyUSClient.get_market_meta({slug}): route={route} latched/banned "
+                        f"too — no fallback read")
+            return None
+        try:
+            return _unwrap_market(await self._sdk.markets.retrieve_by_slug(slug))
+        except Exception as exc:
+            log.warning(f"PolyUSClient.get_market_meta({slug}): route={route} "
+                        f"{type(exc).__name__}: {safe_exc(exc)}")
+            return None
 
     async def _market_payload(self, slug: str) -> Optional[dict]:
         """ONE market's metadata body, unwrapped from its `{"market": {...}}` envelope, or None.
@@ -681,10 +809,10 @@ class PolyUSClient:
         try:
             resp = await self._sdk.markets.retrieve_by_slug(slug)
         except Exception as exc:
-            log.debug(f"PolyUSClient._market_payload({slug}): {exc}")
+            log.warning(f"PolyUSClient._market_payload({slug}): route={_route_of(self)} "
+                        f"{type(exc).__name__}: {safe_exc(exc)}")
             return None
-        md = resp.get("market", resp) if isinstance(resp, dict) else None
-        return md if isinstance(md, dict) else None
+        return _unwrap_market(resp)
 
     async def get_market_status(self, slug: str) -> Optional[str]:
         """The venue's own `status` enum for ONE market (`MARKET_STATUS_*`), or None.
@@ -711,7 +839,7 @@ class PolyUSClient:
         Returns a `Decimal` parsed from the venue's value via `str()` — this is the grid every quote
         price is built on. The venue sends a BARE number here, not the {value,currency} Amount its
         neighbours use, and wraps the payload as {"market": {...}} [both VERIFIED live 2026-07-26].
-        ⛔ THE PARSE LIVES IN `get_market_meta`; errors resolve to None at debug level."""
+        ⛔ THE PARSE LIVES IN `get_market_meta`; errors resolve to None, logged at WARNING."""
         tick, _min_qty = await self.get_market_meta(slug)
         return tick
 
@@ -726,7 +854,7 @@ class PolyUSClient:
 
         ⛔ AND THE CHOKE-POINT FOR THE SOURCE: when `self.public_reader` is set, the GET is made BY THE
         READER, on the collector source route (the guard's REST arm, the WS re-verify, the startup
-        sweep, the flatten pricing and `get_book`/`get_book_depth` all route here). A refusal from
+        sweep and the flatten pricing all route here). A refusal from
         the reader's bucket (`VenueBanned`/`VenueRefused`) RAISES to the caller exactly as our own
         would: retrying on the maker source would re-create the trip this split prevents."""
         # The latch is THIS client's opt-in, so it is honoured before the delegation: a producer
@@ -771,74 +899,6 @@ class PolyUSClient:
             return None, "?", [], None, dict(_EMPTY_BOOK_STATS)
         md = book.get("marketData", {}) if isinstance(book, dict) else {}
         return quote_from_md(md, is_short)
-
-    async def get_book(self, market_slug: str) -> Optional[dict]:
-        """Return raw order book dict (bids/offers) for a market-side slug."""
-        self.check_venue_backoff()      # before the fail-to-None try — see get_fill_quote
-        try:
-            return await self._fetch_book(market_slug, fresh=False)
-        except Exception as exc:
-            log.debug(f"PolyUSClient.get_book({market_slug}): {exc}")
-            return None
-
-    async def get_book_depth(self, token: str) -> Optional[float]:
-        """Authoritative REST depth (shares) at the tradeable side's best level — for the
-        would-fire SAMPLER to log alongside the freeze-prone WS depth, so phantom depth can
-        be caught by ground truth instead of inference. long=offers@min-px, short=bids@max-px.
-        None on error/empty. Deliberately NOT used in the fire path (that fix is deferred)."""
-        slug, is_short = parse_token(token)
-        self.check_venue_backoff()      # before the fail-to-None try — see get_fill_quote
-        try:
-            book = await self._fetch_book(slug, fresh=False)
-        except Exception as exc:
-            log.debug(f"PolyUSClient.get_book_depth({token}): {exc}")
-            return None
-        md = book.get("marketData", {}) if isinstance(book, dict) else {}
-        levels = md.get("bids", []) if is_short else md.get("offers", [])
-        pxs = [p for p in (_amount_to_float(l.get("px")) for l in (levels or []) if l.get("px"))
-               if p is not None]
-        if not pxs:
-            return None
-        best = max(pxs) if is_short else min(pxs)
-        return sum(
-            float(l.get("qty") or 0)
-            for l in levels
-            if l.get("px") and _amount_to_float(l.get("px")) == best
-        )
-
-    async def get_settlement(self, token: str) -> Optional[float]:
-        """Return the market's LONG-side settlement price (1.0=long won, 0.0=long lost,
-        intermediate=void/LFMP fair-value mark), or None if not settled / on error.
-
-        Side-agnostic: settlementPrice is a property of the slug, so the short/long
-        suffix is irrelevant here — the caller (bot.kalshi.settlement) applies the side.
-        Read-only (a GET); safe in any mode, including DRY_RUN."""
-        reader = _reader_of(self)
-        if reader is not None:
-            return await reader.get_settlement(token)
-        slug, _is_short = parse_token(token)
-        try:
-            resp = await self._sdk.markets.settlement(slug)
-        except Exception as exc:
-            log.debug(f"PolyUSClient.get_settlement({slug}): {exc}")
-            return None
-        if not isinstance(resp, dict):
-            return None
-        # The live API returns a plain numeric `settlement` (e.g. {"slug":..,"settlement":0}),
-        # NOT the `settlementPrice: Amount` the SDK type claims. Accept either, and a bare
-        # number. Use `is not None` — a definite long-loss settles at 0 (falsy but valid),
-        # only a MISSING field means not-yet-settled.
-        raw = resp.get("settlement")
-        if raw is None:
-            raw = resp.get("settlementPrice")
-        if raw is None:
-            return None
-        if isinstance(raw, dict):
-            return _amount_to_float(raw)
-        try:
-            return float(raw)
-        except (TypeError, ValueError):
-            return None
 
     async def place_limit_fok(
         self, token: str, price: float, size: float, label: str = ""
@@ -1349,14 +1409,22 @@ class PolyUSClient:
         # ⛔ INSTRUMENTATION ONLY [I2]: the span brackets the create call and nothing else, so the
         # number is send → ack and not the guard's book read above. `perf_counter` because a wall
         # clock can step; recorded ONLY on the acked path (a raise is not an ack).
+        # B2 SEND INSTANT: the last line before the create, after the guard's book read.
+        _sent_ts = time.time()
+        self.last_sent_ts[market_slug] = _sent_ts
+        self.last_sent_mono[market_slug] = time.monotonic()
         _ack_t0 = time.perf_counter()
         try:
             _resp = await self._sdk.orders.create(body)
             _ack_ms = (time.perf_counter() - _ack_t0) * 1000.0
+        except asyncio.CancelledError as exc:
+            exc.sent_ts = _sent_ts                    # type: ignore[attr-defined]
+            raise
         except Exception as exc:
             # Same rule as place_limit_fok: an error is NOT an outcome. We do not know whether the
             # order rested, so the caller must treat this as "unknown" and sweep open orders.
             log.error(f"PolyUSClient GTC order failed for {market_slug}: {exc}")
+            exc.sent_ts = _sent_ts                    # type: ignore[attr-defined]
             raise
         # ⛔ STORED OUTSIDE THE `try:`. A raise from this line
         # inside the block would be logged and re-raised as a CREATE FAILURE, so an order that
@@ -1695,6 +1763,9 @@ _COLLECTOR_FILE_NAMES = {
     "POLYMARKET_US_KEY_ID": "key_id",
     "POLYMARKET_US_SECRET_KEY": "secret_key",
     "POLY_SOURCE_IP": "source_ip",
+    # 2026-09-27 COLLECTOR-SOURCE-IP: the box file carries the process-env name; accept both so a
+    # by-PATH reader (pick verify, spread_watch, passlist-regen) never silently falls to the maker route.
+    "PMB_COLLECTOR_SOURCE_IP": "source_ip",   # both names must hold the COLLECTOR IP; if a file carries both, the LATER line wins
 }
 
 
@@ -1734,8 +1805,27 @@ def _collector_env_file(path: str) -> Optional[dict[str, str]]:
     return out
 
 
+def _collector_fields() -> Optional[dict[str, str]]:
+    """The collector key/secret/source-IP as `collector_reader` resolves them (blank = unset), or
+    None when the env file is MALFORMED. `PMB_COLLECTOR_*` per field, falling back to the file."""
+    # PMB_COLLECTOR_KEY_ID / _SECRET_KEY / _SOURCE_IP → key_id / secret_key / source_ip.
+    fields = {field: os.environ.get(f"PMB_COLLECTOR_{field.upper()}", "").strip()
+              for field in _COLLECTOR_FILE_NAMES.values()}
+    if not all(fields.values()):
+        path = os.environ.get("PMB_COLLECTOR_ENV_FILE", "").strip() or COLLECTOR_ENV_FILE
+        from_file = _collector_env_file(path)
+        if from_file is None:
+            return None
+        for field, value in fields.items():
+            if not value:
+                fields[field] = from_file.get(field, "")
+    return fields
+
+
 def collector_reader(*, prio: int = venue_budget.PRIO_OPERATOR,
-                     allow_during_ban: bool = False) -> Optional[PolyUSClient]:
+                     allow_during_ban: bool = False,
+                     obey_venue_backoff: bool = False,
+                     beside_maker: bool = False) -> Optional[PolyUSClient]:
     """A client on the collector source route for public reads, or None without credentials.
 
     Public GETs use the unauthenticated gateway; the collector source route keeps those reads off
@@ -1755,20 +1845,177 @@ def collector_reader(*, prio: int = venue_budget.PRIO_OPERATOR,
     collector lease. Ordinary reads obey a box ban. Pass `allow_during_ban=True` only for an
     explicit recovery reader; those requests remain metered.
     """
-    # PMB_COLLECTOR_KEY_ID / _SECRET_KEY / _SOURCE_IP → key_id / secret_key / source_ip.
-    fields = {field: os.environ.get(f"PMB_COLLECTOR_{field.upper()}", "").strip()
-              for field in _COLLECTOR_FILE_NAMES.values()}
-    if not all(fields.values()):
-        path = os.environ.get("PMB_COLLECTOR_ENV_FILE", "").strip() or COLLECTOR_ENV_FILE
-        from_file = _collector_env_file(path)
-        if from_file is None:      # malformed: warned with the line number, build nothing
-            return None
-        for field, value in fields.items():
-            if not value:
-                fields[field] = from_file.get(field, "")
+    fields = _collector_fields()
+    if fields is None:             # malformed: warned with the line number, build nothing
+        return None
     if not all(fields.values()):
         log.warning("collector reader: no collector credentials — public reads stay on the maker key")
         return None
-    return PolyUSClient(prio=prio, source_ip=fields["source_ip"],
-                        api_key_id=fields["key_id"], api_secret_key=fields["secret_key"],
-                        allow_during_ban=allow_during_ban)
+    kwargs: dict[str, Any] = {
+        "prio": prio, "source_ip": fields["source_ip"],
+        "api_key_id": fields["key_id"], "api_secret_key": fields["secret_key"],
+        "allow_during_ban": allow_during_ban, "obey_venue_backoff": obey_venue_backoff,
+    }
+    if beside_maker:
+        kwargs["beside_maker"] = True
+    return PolyUSClient(**kwargs)
+
+
+def maker_public_read_ip() -> tuple[str, str]:
+    """`(source_ip, label)` of the bucket the maker's PUBLIC reads meter against, resolved as
+    `poly_live_mm` wires `client.public_reader`: armed maker-public ⇒ D; else the collector route
+    when `collector_reader` would build (all three fields set); else `("", "")` — the maker falls
+    back to its own bucket, which every caller already reads."""
+    if maker_public_requested():
+        return os.environ.get(MAKER_PUBLIC_SOURCE_IP_ENV, "").strip(), "maker-public"
+    fields = _collector_fields()
+    if fields is None or not all(fields.values()):
+        return "", ""
+    return fields["source_ip"], "collector"
+
+
+# ── maker PUBLIC reads on a DEDICATED source IP [I-MAKER-PUBLIC-EGRESS, BUILT NOT ARMED] ──────────
+# Three routes, three buckets: the maker's PRIVATE orders/account on `config.POLY_SOURCE_IP`
+# (blank = default route, `venue_budget_default.json`); the maker's PUBLIC reads on
+# `PMB_MAKER_PUBLIC_SOURCE_IP` (`venue_budget_<ip>.json`); the bulk collectors on the collector
+# IP (`collector_reader`). OFF (unset/0) = today's routing: maker public reads on the collector.
+# ⛔ REQUESTED ⇒ NO FALLBACK to either other route: a misconfigured or unproven route REFUSES.
+
+#: The opt-in. Unset/"0"/"false"/"no" = off; "1"/"true"/"yes" = on; anything else REFUSES.
+MAKER_PUBLIC_ROUTE_ENV = "PMB_MAKER_PUBLIC_ROUTE"
+#: The LOCAL address the maker's public reads bind to (never the external public address).
+MAKER_PUBLIC_SOURCE_IP_ENV = "PMB_MAKER_PUBLIC_SOURCE_IP"
+#: Tag on a reader built by `maker_public_reader`; `recovery_public_reads` keys on it.
+MAKER_PUBLIC_ROUTE = "maker_public"
+#: Egress echo for the canary: NOT the venue, so the canary spends no venue budget on any route.
+#: A public HTTP echo; it needs no cloud account. DUAL-STACK (A + AAAA): a bound transport resolves
+#: only its source address's family (anyio `connect_tcp`), so a v6 route reads its v6 egress and a
+#: v4 route its v4 one; the unbound maker route takes whichever family the host prefers.
+EGRESS_ECHO_URL = "https://api64.ipify.org"
+EGRESS_ECHO_TIMEOUT_S = 10.0
+_OFF = ("", "0", "false", "no")
+_ON = ("1", "true", "yes")
+
+
+class MakerPublicRouteRefused(SystemExit):
+    """A requested maker-public route that is misconfigured or unproven. `problems` is
+    [(refusal_code, message)]; the codes are poly_night finding codes too."""
+
+    def __init__(self, problems: Sequence[tuple[str, str]]) -> None:
+        self.problems = list(problems)
+        super().__init__("\n".join(f"REFUSING [{code}]: {msg}" for code, msg in self.problems))
+
+
+def maker_public_requested() -> bool:
+    return os.environ.get(MAKER_PUBLIC_ROUTE_ENV, "").strip().lower() not in _OFF
+
+
+def maker_public_route_problems() -> list[tuple[str, str]]:
+    """CONFIG-ONLY checks (no request on any route): [] when not requested or when clean."""
+    flag = os.environ.get(MAKER_PUBLIC_ROUTE_ENV, "").strip().lower()
+    if flag in _OFF:
+        return []
+    out: list[tuple[str, str]] = []
+    if flag not in _ON:
+        out.append(("maker_public_flag_invalid",
+                    f"{MAKER_PUBLIC_ROUTE_ENV}={flag!r} is neither on (1/true/yes) nor off"))
+    ip = os.environ.get(MAKER_PUBLIC_SOURCE_IP_ENV, "").strip()
+    if not ip:
+        return out + [("maker_public_ip_missing",
+                       f"{MAKER_PUBLIC_ROUTE_ENV} is on and {MAKER_PUBLIC_SOURCE_IP_ENV} is blank")]
+    try:
+        family = socket.AF_INET6 if ipaddress.ip_address(ip).version == 6 else socket.AF_INET
+    except ValueError:
+        return out + [("maker_public_ip_invalid",
+                       f"{MAKER_PUBLIC_SOURCE_IP_ENV}={ip!r} is not an IP literal")]
+    if _same_ip(ip, config.POLY_SOURCE_IP):
+        out.append(("maker_public_ip_is_maker",
+                    f"{MAKER_PUBLIC_SOURCE_IP_ENV}={ip} is the maker's own POLY_SOURCE_IP"))
+    collector_ip = (_collector_fields() or {}).get("source_ip", "")
+    if not collector_ip:
+        out.append(("maker_public_collector_unknown",
+                    "no collector source IP resolves (PMB_COLLECTOR_SOURCE_IP / "
+                    ".env.collectors) — three distinct routes cannot be proven"))
+    elif _same_ip(collector_ip, ip):
+        out.append(("maker_public_ip_is_collector",
+                    f"{MAKER_PUBLIC_SOURCE_IP_ENV}={ip} is the collector source IP"))
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind((ip, 0))
+    except OSError as exc:
+        out.append(("maker_public_ip_not_local",
+                    f"{MAKER_PUBLIC_SOURCE_IP_ENV}={ip} is not bindable on this host ({exc})"))
+    return out
+
+
+def _same_ip(a: str, b: str) -> bool:
+    """One address however spelled (an IPv6 literal has many spellings); a non-IP compares as text."""
+    a, b = (a or "").strip(), (b or "").strip()
+    try:
+        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    except ValueError:
+        return a == b
+
+
+def maker_public_routes() -> dict[str, str]:
+    """route name → LOCAL source address ("" = default route) for the three routes."""
+    return {"maker": (config.POLY_SOURCE_IP or "").strip(),
+            MAKER_PUBLIC_ROUTE: os.environ.get(MAKER_PUBLIC_SOURCE_IP_ENV, "").strip(),
+            "collector": (_collector_fields() or {}).get("source_ip", "")}
+
+
+async def egress_ip(source_ip: str) -> str:
+    """The EXTERNAL address a request bound to `source_ip` leaves from, per `EGRESS_ECHO_URL`."""
+    transport = (httpx.AsyncHTTPTransport(local_address=source_ip) if source_ip
+                 else httpx.AsyncHTTPTransport())
+    async with httpx.AsyncClient(transport=transport, timeout=EGRESS_ECHO_TIMEOUT_S) as http:
+        resp = await http.get(EGRESS_ECHO_URL)
+        resp.raise_for_status()
+    return str(ipaddress.ip_address(resp.text.strip()))   # canonical; ValueError on a non-address
+
+
+async def route_canary() -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """One echo GET per route; problems unless all three egress addresses are readable AND
+    pairwise distinct. Sends nothing to the venue."""
+    seen: dict[str, str] = {}
+    problems: list[tuple[str, str]] = []
+    for name, source in maker_public_routes().items():
+        try:
+            seen[name] = await egress_ip(source)
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            problems.append(("maker_public_egress_unreadable",
+                             f"{name} route (source {source or 'default'}): {safe_exc(exc)}"))
+    if not problems and len(set(seen.values())) != len(seen):
+        problems.append(("maker_public_egress_not_distinct",
+                         "routes share an egress address: "
+                         + ", ".join(f"{k}={v}" for k, v in seen.items())))
+    return seen, problems
+
+
+async def maker_public_preflight() -> str:
+    """The launch gate. Not requested → "" (today's routing). Requested → the source IP, only
+    after the config checks AND the canary pass; otherwise `MakerPublicRouteRefused`, and the
+    config refusal fires before the canary sends anything."""
+    if not maker_public_requested():
+        return ""
+    problems = maker_public_route_problems()
+    if problems:
+        raise MakerPublicRouteRefused(problems)
+    _seen, problems = await route_canary()
+    if problems:
+        raise MakerPublicRouteRefused(problems)
+    return os.environ.get(MAKER_PUBLIC_SOURCE_IP_ENV, "").strip()
+
+
+def maker_public_reader(source_ip: str, *, allow_during_ban: bool = False) -> PolyUSClient:
+    """The maker's public-read client on its DEDICATED source IP and its own bucket.
+
+    ⛔ A blank `source_ip` RAISES: blank is the default route, i.e. the maker's private IP.
+    No API key override: public GETs go to the unauthenticated gateway, so no key is sent and
+    none needs provisioning. `PRIO_OPERATOR`, as the collector reader it replaces."""
+    if not (source_ip or "").strip():
+        raise ValueError("maker_public_reader: blank source_ip would bind the maker's own route")
+    reader = PolyUSClient(prio=venue_budget.PRIO_OPERATOR, source_ip=source_ip.strip(),
+                          allow_during_ban=allow_during_ban)
+    reader._route = MAKER_PUBLIC_ROUTE
+    return reader

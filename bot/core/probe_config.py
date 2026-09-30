@@ -1,19 +1,19 @@
 """`the probe registration file` — the ONE registration surface for the probe lane's knobs and admission.
 
-⛔ **THE FILE IS THE REGISTRY**. Every rail that asks
-*is this value registered?* (`registry_refusals`, the supervisor's `argv_findings`, the
-amendment-15 event-risk lane scope) answers against THIS FILE, not a python literal.
+⛔ **THE FILE IS THE REGISTRY.** Every rail that asks *is this value registered?*
+(`registry_refusals`, the supervisor's `argv_findings`, the event-risk lane scope) answers
+against THIS FILE, not a python literal.
 
 Five design rules, all load-bearing, all pinned by tests:
 
 1. **FAIL-CLOSED, AT THE POINT OF USE.** A missing file, a missing key, an unknown key or a wrong
    type RAISES `ProbeConfigError` — from `get_config()`, on the PROBE lane, ⛔ **never at import**
-   (an import-time load made a probe-registry typo refuse MAIN-lane launches). No fallback, and
-   absence is never a value; replaces `probe_sports.json`'s "absent ⇒ defaults" branch.
+   (an import-time load would let a probe-registry typo refuse MAIN-lane launches). No fallback;
+   absence is never a value.
 2. **PROVENANCE PER KEY.** Every required key must resolve an amendment tag (`_amendment`, or a
    per-key `_amendments` override). A value nobody can attribute is not registered.
 3. **PRECEDENCE file < CLI.** The file supplies every argparse DEFAULT; a flag overrides it.
-   ⛔ ARMED FLAGS STAY CLI-ONLY — `--i-understand-real-money`, `--assume-no-maintenance`.
+   ⛔ ARMED FLAGS STAY CLI-ONLY — `--i-understand-real-money`.
    Arming is a per-line operator act.
 4. **THE BANNER NAMES THE SOURCE.** `banner_lines` prints every resolved value with `file` / `cli`,
    read off the ARGV; both probe parsers set `allow_abbrev=False`, so an abbreviated flag cannot set
@@ -40,8 +40,8 @@ from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Sequence
 
-#: ⛔ AMENDMENT 34 — ONE SIZING RULE, as registered: a SCALAR = that fixed size, a LIST = draw
-#: uniformly from those rungs per cell (the randomized size A/B's shape, generalised).
+
+#: ⛔ ONE SIZING RULE: a SCALAR = that fixed size, a LIST = draw uniformly from those rungs per cell.
 PlanValue = int | tuple[int, ...]
 
 #: The checked-in registry. Resolved off THIS file's location, not the cwd — the probe lane is
@@ -60,50 +60,46 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
     "supervisor": ("cycle_seconds", "kalshi_sidecar", "reseat_s"),
     "latch": ("rule", "ban_arms_s", "control_share"),
     "admission": ("groups", "class_refused"),
-    #: AMENDMENT 27 — the BACKFILL path's own admission bar. Required, for `admission`'s reason:
-    #: absence would read as "backfill anything the flow floor refused", the pre-amendment policy
-    #: this section exists to end.
+    #: The BACKFILL path's own admission bar. Required: absence would read as "backfill anything
+    #: the flow floor refused".
     "backfill": ("min_prints", "class_exclude"),
 }
 #: Section → keys it MAY carry that are VALUES (not `_META`). ⛔ ADDITIVE KEYS ONLY, and only where
 #: ABSENCE HAS ONE OBVIOUS READING that is also the SAFEST one — `admission.explore` absent means
-#: NO exploration, which is exactly the pre-amendment-24 policy. Everything else stays required:
-#: absence is not a value. A key here still validates fully WHEN PRESENT, and still needs its
-#: provenance tag when present.
-#: ⛔ THE ONE `admission.explore` KEY THAT IS NOT A CELL CLASS [AMENDMENT 42, operator go
-#: 2026-09-10]: the number of SCORE-DISAGREEMENT seats a pick may add — the highest-ranked
-#: candidate of the SHADOW seat score that the incumbent rank refused. It is a pseudo-class so the
-#: cap lives with every other per-pick seat cap and stamps into `admission_v`; the registry
-#: warning that names an unknown class must SKIP it (`poly_probe_night._admission_warnings`).
+#: NO exploration. Everything else stays required: absence is not a value. A key here still
+#: validates fully WHEN PRESENT, and still needs its provenance tag when present.
+#: ⛔ THE ONE `admission.explore` KEY THAT IS NOT A CELL CLASS: the number of SCORE-DISAGREEMENT
+#: seats a pick may add — the highest-ranked candidate of the SHADOW seat score that the incumbent
+#: rank refused. It is a pseudo-class so the cap lives with every other per-pick seat cap and
+#: stamps into `admission_v`; the registry warning that names an unknown class must SKIP it
+#: (`poly_probe_night._admission_warnings`).
 EXPLORE_SCORE_DISAGREEMENT = "score_disagreement"
 _OPTIONAL: dict[str, tuple[str, ...]] = {
     "admission": ("explore",),
-    #: AMENDMENT 33 — absence = NO operator-declared seats, the disarmed
-    #: state and the safest reading. Every entry still validates fully when present.
-    #: AMENDMENT 54 — `burst_gate` absent = `BURST_GATE_ON`, the
-    #: pre-amendment reading: the gate runs, exactly as every file before this key did.
-    "lane": ("fixed_seats", "burst_gate"),
-    #: AMENDMENT 37 — absence = NO class runs unlatched, the safe reading.
+    #: Absence = NO operator-declared seats, the disarmed state and the safest reading. Every
+    #: entry still validates fully when present.
+    #: `burst_gate` absent = `BURST_GATE_ON`: the gate runs.
+    "lane": ("fixed_seats", "burst_gate", "size_ladder"),
+    #: Absence = NO class runs unlatched, the safe reading.
     "latch": ("off_classes",),
-    #: AMENDMENT 41 — absence = NO class is game-clock guarded, the
-    #: pre-amendment reading. ⛔ The SECTION is optional too (see `_clock_guard`), unlike every
-    #: entry above, which are optional keys of REQUIRED sections.
+    #: Absence = NO class is game-clock guarded. ⛔ The SECTION is optional too (see
+    #: `_clock_guard`), unlike every entry above, which are optional keys of REQUIRED sections.
     "clock_guard": ("classes",),
 }
 #: Keys a section may carry that are documentation, never values.
 _META = ("_doc", "_amendment", "_amendments")
 
-#: ⛔ THE OPTIONAL `launch` SECTION [operator ask 2026-09-04]. Key → its accepted python type; the
-#: value is the DEFAULT for the matching `poly_probe_supervisor` flag, and an explicit flag still
-#: overrides it (file < CLI, rule 3).
-#: ⛔ IT IS THE ONE **OPTIONAL** SECTION: absence has one unambiguous reading — the pre-2026-09-04
-#: line, every trial flag OFF — and `LAUNCH_DEFAULTS` is that reading written down, so a file
-#: without the block composes a BYTE-IDENTICAL child line. ⛔ The vocabulary is still CLOSED.
+#: ⛔ THE OPTIONAL `launch` SECTION. Key → its accepted python type; the value is the DEFAULT for
+#: the matching `poly_probe_supervisor` flag, and an explicit flag still overrides it (file < CLI,
+#: rule 3).
+#: ⛔ IT IS THE ONE **OPTIONAL** SECTION: absence means every trial flag OFF, and `LAUNCH_DEFAULTS`
+#: is that reading written down, so a file without the block composes a BYTE-IDENTICAL child line.
+#: ⛔ The vocabulary is still CLOSED.
 _LAUNCH_TYPES: dict[str, type | tuple[type, ...]] = {
     "improve_ab": bool,
-    #: AMENDMENT 23 — the per-RUN randomized REQUOTE-CADENCE arm, and the arm SET it draws from
-    #: (a list of STRINGS, parsed to `Decimal`: the cadence is a registered value, never a float
-    #: literal). `requote_ab: false` with a set present draws nothing.
+    #: The per-RUN randomized REQUOTE-CADENCE arm, and the arm SET it draws from (a list of
+    #: STRINGS, parsed to `Decimal`: the cadence is a registered value, never a float literal).
+    #: `requote_ab: false` with a set present draws nothing.
     "requote_ab": bool,
     "requote_arms_s": list,
     "rebate_step": bool,
@@ -112,6 +108,8 @@ _LAUNCH_TYPES: dict[str, type | tuple[type, ...]] = {
     "depth_sidecar": bool,
     "gamestate_sidecar": bool,
     "conditional_poll": bool,
+    "audit_dephase": bool,
+    "book_smoother": bool,
 }
 #: ⛔ ABSENCE = TODAY'S LINE. Not "the shipped values" — the values a supervisor line carried
 #: before any of this existed.
@@ -125,6 +123,8 @@ LAUNCH_DEFAULTS: dict[str, Any] = {
     "depth_sidecar": False,
     "gamestate_sidecar": False,
     "conditional_poll": False,
+    "audit_dephase": False,
+    "book_smoother": False,
 }
 #: ⛔ `rebate_step_mode`'s CLOSED vocabulary, mirroring `bot.poly_us.maker.REBATE_STEP_MODES` (where
 #: the modes are owned) so the loader refuses a typo without importing the maker into every picker.
@@ -132,30 +132,32 @@ REBATE_STEP_MODES: frozenset[str] = frozenset({"floor", "optimal"})
 
 #: ⛔ OUTER BOUNDS, NOT POLICY. The file is operator-editable and a fat-fingered zero is the failure
 #: these catch — `max_cells: 80` or `loss_cap: "10000"` would otherwise be a REGISTERED value with
-#: an amendment tag beside it. They sit far outside every registered value (8 / 3h / <n>).
+#: a provenance tag beside it. They sit far outside every registered value.
 #: ⚠️ RESIDUAL RISK: a file edit WITHIN these bounds still arms, and `_amendment` tags are
 #: PRESENCE-checked, never verified against the prereg. Registration surface, not authorisation.
-#: ⛔ AMENDMENT 17's OUTER BOUND likewise: the flow floor's bar is `flow_floor_gate_mult ×
-#: poly_burst_gate.DEFAULT_MIN_PRINTS`, and a fat-fingered 20 would refuse the whole venue. It is 2.
+#: ⛔ The flow floor's bar is `flow_floor_gate_mult × poly_burst_gate.DEFAULT_MIN_PRINTS`, and a
+#: fat-fingered 20 would refuse the whole venue. Its outer bound is 2.
 FLOW_FLOOR_MULT_CEILING = 10
-MAX_CELLS_CEILING = 40   # 24 -> 40, AMENDMENT 40: 30 auto-picks + 6 declared seats (24 = , 20 = )
+MAX_CELLS_CEILING = 40   # 30 auto-picks + 6 declared seats, with headroom
 MAX_SECONDS_CEILING = 86400
 LOSS_CAP_CEILING = Decimal("1000")
 #: ⛔ OUTER BOUND ON A TYPO for ANY size this registry carries — a declared seat's, and every
-#: value of `lane.size_plan`: every other rail on the
-#: number (--max-total-contracts, lawful reach, the per-book cap) is DERIVED from it and scales
-#: with a typo instead of bounding it. Far outside every operator value; never a policy.
+#: value of `lane.size_plan`: every other rail on the number (--max-total-contracts, lawful reach,
+#: the per-book cap) is DERIVED from it and scales with a typo instead of bounding it. Far outside
+#: every operator value; never a policy.
 SIZE_CEILING = 500
-#: ⛔ AMENDMENT 31's OUTER BOUND on `lane.max_cells_per_second`. The MEASURED per-cycle request
-#: model is linear in the cell count and measures no sustained CF ceiling, so no CF number is
-#: quoted here. The binding number is the pacer's own `bot.poly_us.maker.DEFAULT_MAX_REQ_PER_S`;
-#: the ceiling is an outer bound on a typo, never a policy.
-CELLS_PER_SECOND_CEILING = Decimal("1")   # an outer bound on a typo  # placeholder — production value withheld
+#: ⛔ OUTER BOUND on `lane.max_cells_per_second`. The measured per-cycle request model is
+#: `req ≈ 2.5·N + 1.2` (the private design notes § 2, at the pacer) — NOT
+#: "~2 requests per cell"; no sustained CF ceiling is measured, so none is quoted here. The binding
+#: number is the pacer's own `bot.poly_us.maker.DEFAULT_MAX_REQ_PER_S`. An outer bound on a typo,
+#: never a policy.
+CELLS_PER_SECOND_CEILING = Decimal("1")   # 36 seats at the 4 s arm = 9.0  # placeholder — production value withheld
 
-#: ⛔ AMENDMENT 31 — the CLOSED vocabulary of a `lane.fixed_seats` entry, and of its `park` block.
+#: ⛔ The CLOSED vocabulary of a `lane.fixed_seats` entry, and of its `park` block.
 #: Unknown sub-key refuses: an operator's typo (`"sizes"`, `"tick"`) must never seat a book at a
 #: number nobody registered, and a silently-ignored key is exactly that.
-FIXED_SEAT_KEYS: frozenset[str] = frozenset({"slug", "size", "park", "until"})
+FIXED_SEAT_KEYS: frozenset[str] = frozenset({"slug", "size", "park", "until", "cap_fills",
+                                              "cap_fills_experiment", "reduce_only"})
 FIXED_SEAT_PARK_KEYS: frozenset[str] = frozenset({"side", "ticks"})
 FIXED_SEAT_PARK_SIDES: frozenset[str] = frozenset({"bid", "ask"})
 #: ⛔ THE MAKER'S OWN PARK FLOOR, MIRRORED — `bot.poly_us.maker.PARK_MIN_TICKS_OFF` owns it, and a
@@ -166,20 +168,23 @@ FIXED_SEAT_PARK_SIDES: frozenset[str] = frozenset({"bid", "ask"})
 #: already spent. A declared park is registered hours earlier and can be refused then.
 PARK_MIN_TICKS_OFF = 100  # placeholder — production value withheld
 
-#: ⛔ THE `size_rule` TAPE TAG FOR A SCALAR PLAN VALUE [AMENDMENT 34]. There is NO size MODE key
-#: any more: the rule is DERIVED from the resolved plan value, so config and tape cannot disagree.
+#: ⛔ THE `size_rule` TAPE TAG FOR A SCALAR PLAN VALUE. There is NO size MODE key: the rule is
+#: DERIVED from the resolved plan value, so config and tape cannot disagree.
 SIZE_RULE_FIXED = "fixed"
-#: ⛔ AMENDMENT 34 — THE `lane.size_plan` SUB-KEYS, a CLOSED vocabulary (a typo must never drop a
-#: sizing rule silently). `by_class` names `scripts.poly_probe_night.CELL_CLASSES` classes;
-#: `by_slug` names books. Resolution order is slug → class → default (`SizePlan.value_for`).
-SIZE_PLAN_KEYS: frozenset[str] = frozenset({"default", "by_class", "by_slug"})
+#: ⛔ A drawn size LIFTED to its min-rebate starting rung: no longer a draw, so it never carries a
+#: `rand…` arm tag.
+SIZE_RULE_REBATE_FLOOR = "rebate_floor"
+#: ⛔ THE `lane.size_plan` SUB-KEYS, a CLOSED vocabulary (a typo must never drop a sizing rule
+#: silently). `by_class` names `scripts.poly_probe_night.CELL_CLASSES` classes; `by_slug` names
+#: books. Resolution order is slug → class → default (`SizePlan.value_for`).
+SIZE_PLAN_KEYS: frozenset[str] = frozenset({"default", "by_class", "by_slug", "rebate_floor"})
 
 
 #: ⛔ THE `size_rule` TAPE VOCABULARY AS A SHAPE, not a set — the tags are DERIVED from plan
-#: values, so any ladder an operator registers produces its own. `fixed_seat` is RETIRED
-#: (AMENDMENT 34 tags a declared seat `fixed`, and the picks tape's own `fixed_seat` column
-#: carries the distinction) and stays admissible so rows written before 2026-09-09 still read.
-_SIZE_RULE_RE = re.compile(r"^(?:fixed|fixed_seat|rand\d+(?:_\d+)*)$")
+#: values, so any ladder an operator registers produces its own. `fixed_seat` is no longer written
+#: (a declared seat tags `fixed`; the picks tape's `fixed_seat` column carries the distinction) and
+#: stays admissible so older rows still read.
+_SIZE_RULE_RE = re.compile(r"^(?:fixed|fixed_seat|rebate_floor|rand\d+(?:_\d+)*)$")
 
 
 def is_size_rule(tag: str) -> bool:
@@ -191,11 +196,10 @@ def is_size_rule(tag: str) -> bool:
 def size_rule_for(value: "PlanValue") -> str:
     """The `size_rule` tape tag a resolved plan value carries — DERIVED, never registered.
 
-    A SCALAR is `fixed`; a LIST is `rand` + its rungs ascending, underscore-joined, so the shipped
-    default `[5, 10]` tags exactly `rand5_10` (byte-identical to every row on tape since AMENDMENT
-    16, which is what keeps `scripts.poly_size_calib.read_arms` admitting them) and any OTHER
-    ladder tags a DIFFERENT rule — `[5, 10, 20]` → `rand5_10_20`. ⛔ A value alone cannot tell a
-    drawn 5 from a declared 5; the tag is what separates the treatments on tape.
+    A SCALAR is `fixed`; a LIST is `rand` + its rungs ascending, underscore-joined, so `[5, 10]`
+    tags exactly `rand5_10` (what keeps `scripts.poly_size_calib.read_arms` admitting older rows)
+    and any OTHER ladder tags a DIFFERENT rule — `[5, 10, 20]` → `rand5_10_20`. ⛔ A value alone
+    cannot tell a drawn 5 from a declared 5; the tag is what separates the treatments on tape.
     """
     if isinstance(value, int):
         return SIZE_RULE_FIXED
@@ -204,40 +208,40 @@ def size_rule_for(value: "PlanValue") -> str:
 #: ⛔ THE PROBE LANE'S ADVERSE-LATCH SCOPE — a CLOSED vocabulary, fail-closed, and the ONE key in
 #: this file the maker itself reads.
 #: `kill_reverted_lifetime` = the book is latched for the RUN LIFETIME: no deadline is written,
-#: `maker.draw_ban_seconds` is never reached. Incumbent since cycle-4's falsifier (b) fired. It
-#: is the value the per-night harm stop flips BACK to.
-#: `rand900_1800` = the randomized timed ban — ⛔ **RETIRED AS A RUN RULE**
-#: (`LATCH_RULES_RETIRED`). Its harm cap still governs: cumulative ≤ −<n> → PAUSE; any night ≤ −<n>
-#: → the next night runs `kill_reverted_lifetime` until scored.
+#: nothing is re-admitted, `maker.draw_ban_seconds` is never reached. It is the incumbent and the
+#: value the per-night harm stop flips BACK to.
+#: `rand900_1800` = the randomized timed ban — ⛔ **NOT LOADABLE** (`LATCH_RULES_RETIRED`). Its harm
+#: cap still governs: cumulative ≤ −<n> → PAUSE; any night ≤ −<n> → the next night runs
+#: `kill_reverted_lifetime` until scored.
 #: ⛔ AN UNKNOWN STRING REFUSES — a typo must not silently re-admit banned books nor un-arm a trial.
 #: ⛔ THE TAPE TAG IS THIS STRING — `latch_rule` on the arming fill carries it verbatim.
-#: `off` = ⛔ THE CONTROL ARM [AMENDMENT 19c, the private design notes].
+#: `off` = ⛔ THE CONTROL ARM (the private design notes).
 #: The adverse-latch ARMING is skipped for this book: no `_latch_adverse`, no ban, no deadline.
 #: EVERYTHING ELSE IS UNTOUCHED — mark tripwire, width shield, `cooldown_until`, per-book caps,
 #: cap-fills, durable loss cap and teardown all still govern. The TRIGGER is still EVALUATED and the
 #: arming row is still TAPED (`latch_rule=off`, `latch_ban_s` blank).
 #: ⛔ IT IS NOT `--adverse-cooldown-s 0`, which kills the MARK TRIPWIRE too.
 #: ⛔⛔ IT IS A TAPE TAG AND A PER-SLUG SET — **NOT** A `latch.rule` VALUE, and the loader REFUSES it
-#: as one: admitting it made `latch.rule: "off"` a whole-run disarm past the 0.5 `control_share`
-#: ceiling, printed the wrong rail scope in the banner, and filed a fully-unlatched night into the
-#: PROTECTED arm. The ONLY way off is per-cell (`latch.control_share` draws, `--latch-off-slugs`
-#: carries), so the ceiling, the tape and the banner all see it.
+#: as one: as a run rule it would be a whole-run disarm past the 0.5 `control_share` ceiling, print
+#: the wrong rail scope in the banner, and file a fully-unlatched night into the PROTECTED arm. The
+#: ONLY way off is per-cell (`latch.control_share` draws, `--latch-off-slugs` carries), so the
+#: ceiling, the tape and the banner all see it.
 LATCH_RULE_LIFETIME = "kill_reverted_lifetime"
 LATCH_RULE_RAND_900_1800 = "rand900_1800"
-#: ⛔ RETIRED AS A RUN RULE. The tag stays a CONSTANT because the
-#: 2026-09-02 cycle-1 fills tape carries it — but it is no longer LOADABLE: it used to load and
-#: fall down the `kill_reverted_lifetime` branch, so the arm the tape named and the rail the run
-#: served disagreed row by row. It refuses BY NAME instead.
+#: ⛔ NOT A RUN RULE (superseded by the private design notes). The tag stays
+#: a CONSTANT because older fills tapes carry it, but it is not LOADABLE: loading it would fall down
+#: the `kill_reverted_lifetime` branch, so the arm the tape named and the rail the run served would
+#: disagree row by row. It refuses BY NAME instead.
 LATCH_RULES_RETIRED: frozenset[str] = frozenset({LATCH_RULE_RAND_900_1800})
-#: ⛔ THE RE-REGISTERED FOUR-ARM DRAW [operator-ordered 2026-09-02,
-#: the private design notes]. Same draw shape as `rand900_1800` — uniform
-#: over `bot.poly_us.maker.LATCH_BAN_ARMS_S`, INDEPENDENT OF SEVERITY — but over FOUR log-spaced
-#: arms {60, 180, 600, 1800} s: the estimand is a CURVE, re-entry-window price P&L on log(ban).
+#: ⛔ THE FOUR-ARM DRAW (the private design notes). Same draw shape as
+#: `rand900_1800` — uniform over `bot.poly_us.maker.LATCH_BAN_ARMS_S`, INDEPENDENT OF SEVERITY — but
+#: over FOUR log-spaced arms {60, 180, 600, 1800} s: the estimand is a CURVE, re-entry-window price
+#: P&L on log(ban).
 LATCH_RULE_RAND_60_180_600_1800 = "rand60_180_600_1800"
 
-#: ⛔ THE TWO-ARM CURVE [operator-decided 2026-09-04, the private design notes § 6].
-#: Same draw shape, over {180, 1800} s: FOUR levels are structurally unreachable at ~5 usable
-#: episodes a night with 53% censored. ⛔ The four-arm tag is NOT retired — this is an ADDITION.
+#: ⛔ THE TWO-ARM CURVE (the private design notes § 6). Same draw shape, over
+#: {180, 1800} s: FOUR levels are structurally unreachable at ~5 usable episodes a night with 53%
+#: censored. ⛔ The four-arm tag is still loadable.
 LATCH_RULE_RAND_180_1800 = "rand180_1800"
 LATCH_RULE_OFF = "off"
 #: ⛔ `LATCH_RULE_OFF` IS NOT IN HERE. See its comment — it is a tape tag, not a run rule.
@@ -251,9 +255,10 @@ LATCH_RULES: frozenset[str] = frozenset({LATCH_RULE_LIFETIME,
 #: so a random tag whose registered arms are not the file's would tape one arm set while the run
 #: served another. The loader REFUSES that pair by name; a tag added here is not runnable until the
 #: maker's own constant is flipped to its arms — a money-path change and an operator act.
-#: ⛔⛔ **THE REGISTERED CLUSTER FLOOR FOR THE BAN CURVE** — the TRIAL's number, not the analysis
-#: tool's default, which the curve reader used to borrow. ⛔ The
-#: CI is still printed from 5 clusters, labelled **PROVISIONAL**: the floor gates the VERDICT.
+#: ⛔⛔ **THE REGISTERED CLUSTER FLOOR FOR THE BAN CURVE: 10 `(run_id, slug)` CLUSTERS PER ARM**
+#: [latch_ban_curve_rereg_2026-09-02.md § Power] — the TRIAL's number, not
+#: `poly_class_markout.MIN_CLUSTERS_FOR_CI` (5). ⛔ The CI is still printed from 5 clusters,
+#: labelled **PROVISIONAL**: the floor gates the VERDICT.
 LATCH_MIN_CLUSTERS_PER_ARM = 10
 
 LATCH_BAN_ARMS_BY_RULE: dict[str, tuple[float, ...]] = {
@@ -261,52 +266,50 @@ LATCH_BAN_ARMS_BY_RULE: dict[str, tuple[float, ...]] = {
     LATCH_RULE_RAND_180_1800: (180.0, 1800.0),
 }
 
-#: ⛔ THE PER-CELL CONTROL SHARE'S CEILING [AMENDMENT 19c]. The control arm FORGOES the latch's
-#: protection on the cells it draws, so its share is bounded at half the slate; the re-reg harm cap
-#: is denominated per NIGHT. A fat-fingered `"0.9"` refuses at load.
+#: ⛔ THE PER-CELL CONTROL SHARE'S CEILING. The control arm FORGOES the latch's protection on the
+#: cells it draws, so its share is bounded at half the slate; the harm cap is denominated per
+#: NIGHT. A fat-fingered `"0.9"` refuses at load.
 LATCH_CONTROL_SHARE_CEILING = Decimal("0.5")
 
-#: ⛔ THE SUB-CONTRACT CLOSE LANE — a CLOSED vocabulary, fail-closed, same shape as
-#: `latch.rule`.
-#: ⛔ **`off` IS NOT BYTE-FOR-BYTE — one change is UNGATED, and it moves in BOTH directions.** The
-#: per-market `minimumTradeQty` replaced the global 0.01 at order time regardless of this switch:
-#:   · a book whose venue minimum is ABOVE 0.01 (**1** on 684 `tec-*` futures) now REPORTS a residue
-#:     that used to be sent and refused — strictly fewer wasted requests;
-#:   · a book whose venue minimum is BELOW 0.01 now SENDS a short-dust close the old code refused —
-#:     benign by construction (passive, post-only, an EXACT reduce bounded by |inv|). **Deliberately
-#:     NOT clamped to 0.01.**
-#: `off` = the pre-build behaviour: a sub-contract LONG residue is REPORTED and never placed, and a
-#: stood-down book holding dust quotes NOTHING. `on` = both become a PASSIVE, POST-ONLY, REDUCING
-#: order sized to the EXACT fraction held (`ORDER_INTENT_SELL_LONG` long, `BUY_LONG` short).
-#: ⛔ THE EVIDENCE GAP IS STATED RATHER THAN CLOSED: a fractional `SELL_LONG` has NEVER BEEN SENT by
-#: this repo — the 2026-08-06 box probe echoed fractional quantities under `BUY_LONG` only, so until
-#: the first fill every `sell_long` order is `[UNVERIFIED-BY-FILL]`. The taker alternative was
-#: audited and rejected (the private design notes § Verdict).
-#: ⛔ SHIPPED `on` PER THE OPERATOR ORDER (revert = this line to `off` plus a per-run go); an
-#: UNKNOWN STRING REFUSES rather than falling back either way.
+#: ⛔ THE SUB-CONTRACT CLOSE LANE — a CLOSED vocabulary, fail-closed, same shape as `latch.rule`.
+#: ⛔ **`off` DOES NOT RESTORE EVERYTHING — the per-market `minimumTradeQty` (not a global 0.01)
+#: gates order time regardless of this switch, in BOTH directions:**
+#:   · a book whose venue minimum is ABOVE 0.01 (**1** on `tec-*` futures) REPORTS the residue
+#:     instead of sending a request the venue refuses;
+#:   · a book whose venue minimum is BELOW 0.01 SENDS a short-dust close — benign by construction
+#:     (passive, post-only, an EXACT reduce bounded by |inv|). **Deliberately NOT clamped to 0.01.**
+#: `off` = a sub-contract LONG residue is REPORTED and never placed, and a stood-down book holding
+#: dust quotes NOTHING. `on` = both become a PASSIVE, POST-ONLY, REDUCING order sized to the EXACT
+#: fraction held (`ORDER_INTENT_SELL_LONG` long, `BUY_LONG` short).
+#: ⛔ EVIDENCE GAP: a fractional `SELL_LONG` has NEVER BEEN SENT by this repo — the box probe echoed
+#: fractional quantities under `BUY_LONG` only, so until the first fill every `sell_long` order is
+#: `[UNVERIFIED-BY-FILL]`. The taker alternative was audited and rejected
+#: (the private design notes § Verdict).
+#: ⛔ SHIPPED `on` (revert = this line to `off` plus a per-run go); an UNKNOWN STRING REFUSES
+#: rather than falling back either way.
 FRACTIONAL_CLOSE_ON = "on"
 FRACTIONAL_CLOSE_OFF = "off"
 FRACTIONAL_CLOSE_MODES: frozenset[str] = frozenset({FRACTIONAL_CLOSE_ON, FRACTIONAL_CLOSE_OFF})
 
 #: ⛔ THE PICK-TIME QUOTABILITY GATE — a CLOSED vocabulary, fail-closed, same shape as
-#: `latch.rule` / `fractional_close` [AMENDMENT 19a, operator-ordered 2026-09-02]. `on` = the gate
-#: screens candidates at pick time; `off` = the pick is BYTE-IDENTICAL to the pre-build one.
+#: `latch.rule` / `fractional_close`. `on` = the gate screens candidates at pick time; `off` = the
+#: pick is BYTE-IDENTICAL to an ungated one.
 #: ⛔ AN UNKNOWN STRING REFUSES rather than falling back either way.
 #:
-#: ⛔⛔ THE TOUCH-WIDTH CRITERION WAS PROPOSED AND IS **REFUTED** — DO NOT RE-ADD IT. A draft carried
-#: `max_touch_ticks` (refuse a book whose duration-weighted median touch width is ≤ 1 tick, since
-#: `pick_quotes` cannot IMPROVE a one-tick touch). The reasoning is correct and the SCREEN INVERTED
-#: [night read]: the median touch width was 1 tick on every seated earner, so a width screen
-#: would have de-seated nearly every cell including every earner, and the dead seats it passed
-#: died of NO FLOW. FLOW separates dead from live, not WIDTH. The private suite pins its ABSENCE.
+#: ⛔⛔ A TOUCH-WIDTH CRITERION IS **REFUTED** — DO NOT ADD IT (refuse a book whose median touch width
+#: is ≤ 1 tick, since `pick_quotes` cannot IMPROVE a one-tick touch). The screen INVERTS
+#: [night_read_2026-09-02.md §1, 16 cells]: the median touch was **1 tick on EVERY seated earner**,
+#: so T=2 de-seats **15 of 16 cells including all 9 earners**, and the dead seats it passes die of
+#: **NO FLOW** (2–18 arrivals/h vs 650–1,704/h on every earner).
+#: FLOW separates dead from live, not WIDTH. `tests/test_poly_probe_night.py` pins its ABSENCE.
 QUOTABILITY_ON = "on"
 QUOTABILITY_OFF = "off"
 QUOTABILITY_MODES: frozenset[str] = frozenset({QUOTABILITY_ON, QUOTABILITY_OFF})
 
-#: ⛔ AMENDMENT 54 — `lane.burst_gate`: does the burst gate RUN at all. `off` means no gate
-#: process, no drained start for a gated cell, every cell `normal` at admit. Fail-closed like
-#: every other mode vocabulary: an unrecognised value refuses rather than resolving either way.
-#: ⛔ ABSENT = `BURST_GATE_ON`, the pre-amendment line, so an older file behaves as it did.
+#: ⛔ `lane.burst_gate`: does the burst gate RUN at all. `off` means no gate process, no drained
+#: start for a gated cell, every cell `normal` at admit. Fail-closed like every other mode
+#: vocabulary: an unrecognised value refuses rather than resolving either way.
+#: ⛔ ABSENT = `BURST_GATE_ON`, so an older file behaves as it did.
 BURST_GATE_ON = "on"
 BURST_GATE_OFF = "off"
 BURST_GATE_MODES: frozenset[str] = frozenset({BURST_GATE_ON, BURST_GATE_OFF})
@@ -337,11 +340,11 @@ class ProbeConfigError(ValueError):
 
 @dataclass(frozen=True)
 class SizePlan:
-    """⛔ AMENDMENT 34 — `lane.size_plan`: THE SIZE PER BOOK, one registration.
+    """⛔ `lane.size_plan`: THE SIZE PER BOOK, one registration.
 
-    Replaces `lane.size` + `lane.size_mode` + `lane.size_registered` (all three REMOVED from the
-    file; the loader refuses them as unknown keys, which is the operator's typo guard). One value
-    per level, resolved slug → class → default by `value_for`; a LIST draws, a SCALAR is fixed.
+    `lane.size` / `lane.size_mode` / `lane.size_registered` are refused as unknown keys (the
+    operator's typo guard). One value per level, resolved slug → class → default by `value_for`;
+    a LIST draws, a SCALAR is fixed.
     """
     default: PlanValue
     #: `scripts.poly_probe_night.CELL_CLASSES` name → its plan value.
@@ -349,6 +352,9 @@ class SizePlan:
     #: Book slug → its plan value. ⛔ A `lane.fixed_seats` entry for the same slug WINS (its size
     #: is the operator's explicit number); the loader refuses the two DISAGREEING about one slug.
     by_slug: Mapping[str, PlanValue]
+    #: ⛔ Lift a drawn size to its min-rebate starting rung
+    #: (`poly_probe_night.assign_cell_sizes`). OFF unless the operator registers `true`.
+    rebate_floor: bool = False
 
     def value_for(self, slug: str, cls: str) -> PlanValue:
         """The registered plan value for one cell — slug beats class beats default."""
@@ -372,20 +378,18 @@ class SizePlan:
 
 @dataclass(frozen=True)
 class FixedSeat:
-    """⛔ AMENDMENT 31 — ONE OPERATOR-DECLARED SEAT, seated in every window IN ADDITION to the
-    auto-pick the private design notes.
+    """⛔ ONE OPERATOR-DECLARED SEAT, seated in every window IN ADDITION to the auto-pick
+    the private design notes.
 
     ⛔ IT IS THE OPERATOR'S NUMBER, NOT A DRAW. `size` is written here, so no `lane.size_plan`
-    draw ever touches a fixed seat. ⛔ AMENDMENT 32 — AND IT IS NOT
-    LADDER-VALIDATED (an earlier cut refused an off-ladder declared size at parse time; that check
-    is DELETED). ⛔ AMENDMENT 34 — it WINS over `size_plan.by_slug`, and the loader REFUSES a slug
-    named in both (the seat expires, a by_slug entry does not). Resolve it through `seat_size`,
-    and let the safety rails bound it.
+    draw ever touches a fixed seat, and it is NOT LADDER-VALIDATED. ⛔ It WINS over
+    `size_plan.by_slug`, and the loader REFUSES a slug named in both (the seat expires, a by_slug
+    entry does not). Resolve it through `seat_size`, and let the safety rails bound it.
 
     ⛔ THERE IS NO PER-SEAT `requote_s`, and there must not be one until the maker has per-book
-    cadence: `poly_live_mm.py:1014 --requote-s` is ONE float and the quote loop sleeps ONE cadence
-    (`poly_live_mm.py:1900`), so a declared 10 s on a 4 s lane would be quoted every 4 s and the
-    request-rate rail would under-count by exactly that lie. A fixed seat rides the lane cadence.
+    cadence: `poly_live_mm.py --requote-s` is ONE float and the quote loop sleeps ONE cadence, so a
+    declared 10 s on a 4 s lane would be quoted every 4 s and the request-rate rail would
+    under-count by exactly that lie. A fixed seat rides the lane cadence.
     """
     slug: str
     #: ⛔ Decimal FROM ITS STRING FORM [CLAUDE.md § Code style] — it is a size that spends money.
@@ -399,6 +403,18 @@ class FixedSeat:
     #: become an indefinite seat the day nobody remembers to delete the line. Past it the entry is
     #: IGNORED with a banner line, never silently.
     until: str = ""
+    #: This seat's `--cap-fills`, or `None` = the line's lane scalar. Per-book on the maker line
+    #: (`maker.parse_sizes`), so reach = size × (cap_fills + 1) and the guard follow this book.
+    cap_fills: Optional[int] = None
+    #: ⛔ The politics cap_fills experiment the private design notes:
+    #: each child launch draws arm A (size/2, cap 2) or arm B (size, cap 1) per seat, off
+    #: `seat_cap_arm`. `False` = never drawn (the control, and every other seat).
+    cap_fills_experiment: bool = False
+    #: ⛔ RETIRE THIS SEAT: stays on `--slugs` (managed, inside its per-book caps) but the line
+    #: carries `--pull-at SLUG:now`, so the maker quotes it reduce-only from cycle 1 — the reducing
+    #: side only, clamped to |inv|, a flat book quotes nothing. EXEMPT from `until` expiry (see
+    #: `expired_at`): the seat stays until the operator deletes the entry.
+    reduce_only: bool = False
 
     def expired_at(self, window_start: float) -> bool:
         """Is this registration past its `until` date, for an evening OPENING at `window_start`?
@@ -413,7 +429,9 @@ class FixedSeat:
         ⛔ `until` IS INCLUSIVE: it names the LAST evening that may open. Expired iff the opening
         date is strictly after it.
         """
-        if not self.until:
+        # ⛔ A RETIRING seat never expires: expiry would take its position OFF the slate
+        # (off-slate carry) instead of letting the maker work it to flat.
+        if not self.until or self.reduce_only:
             return False
         opened = dt.datetime.fromtimestamp(window_start, dt.timezone.utc).date()
         return opened > dt.date.fromisoformat(self.until)
@@ -421,14 +439,14 @@ class FixedSeat:
 
 def seat_size(slug: str, cls: str, entry: Optional[FixedSeat], cfg: "ProbeConfig",
               rng: Optional[random.Random] = None) -> tuple[int, str]:
-    """⛔ AMENDMENT 34 — THE ONE PLACE ANY SEAT'S SIZE IS RESOLVED, auto-picked or declared.
+    """⛔ THE ONE PLACE ANY SEAT'S SIZE IS RESOLVED, auto-picked or declared.
     Returns `(contracts, size_rule)`; nobody reads `FixedSeat.size` or a plan value directly.
 
     ⛔ A DECLARED SEAT (`entry`) WINS: its `size` is the operator's explicit number and outranks
     `lane.size_plan.by_slug` — which the loader refuses to co-exist with for the same slug, so the
     precedence is never silent. Otherwise the plan resolves slug → class → default, and a
     LIST value DRAWS uniformly — ⛔ NOTHING ABOUT THE CELL IS READ IN THE DRAW. That is the
-    experiment (AMENDMENT 16, generalised).
+    experiment.
 
     ⛔ THE RNG IS AN ARGUMENT, not a module global: the draw is deterministic under test and one
     evening's assignments come off one auditable stream.
@@ -448,24 +466,53 @@ def seat_size(slug: str, cls: str, entry: Optional[FixedSeat], cfg: "ProbeConfig
     return int(rng.choice(value)), size_rule_for(value)
 
 
+#: `cap_arm` tape values the private design notes.
+CAP_ARM_A, CAP_ARM_B, CAP_ARM_CONTROL = "A", "B", "control"
+CAP_ARMS: frozenset[str] = frozenset({CAP_ARM_A, CAP_ARM_B, CAP_ARM_CONTROL})
+
+
+def cap_arm_seed(session_id: str, cycle: int, slug: str) -> str:
+    """The per-(session, child launch, seat) draw seed — `improve_ab_seed`'s family (session key +
+    a stream tag + the child-launch index, no process entropy), its own stream, one draw PER SEAT
+    so seats are independent. ⛔ THE CHILD-LAUNCH INDEX, NEVER THE EPOCH: the child is the day,
+    while epochs are ~900 s reseat generations — an epoch key re-draws a live seat's size mid-run
+    at a cap_fills fixed at launch."""
+    return f"{session_id}|capfills|cycle{int(cycle)}|{slug}"
+
+
+def seat_cap_arm(seat: FixedSeat, session_id: str,
+                 cycle: int) -> tuple[str, int, Optional[int]]:
+    """`(cap_arm, size, cap_fills)` for one declared seat at a child launch.
+
+    Unflagged ⇒ `control` at the declared pair, never drawn. Flagged ⇒ a fair coin off
+    `cap_arm_seed(session_id, cycle, slug)`: A = (size/2, cap 2), B = (size, cap 1). No session (a hand
+    launch) ⇒ B, the registered pair: there is no key to draw on."""
+    # A RETIRING seat is never drawn: it only reduces, so it is not an arm of the experiment.
+    if not seat.cap_fills_experiment or seat.reduce_only:
+        return CAP_ARM_CONTROL, int(seat.size), seat.cap_fills
+    if session_id and random.Random(cap_arm_seed(session_id, cycle, seat.slug)).random() < 0.5:
+        return CAP_ARM_A, int(seat.size) // 2, 2
+    return CAP_ARM_B, int(seat.size), 1
+
+
 @dataclass(frozen=True)
 class ProbeConfig:
     """The resolved registry, and WHERE each value's authority comes from."""
-    #: ⛔ AMENDMENT 34 — the ONE size registration, per book. Resolve THROUGH `seat_size`.
+    #: ⛔ The ONE size registration, per book. Resolve THROUGH `seat_size`.
     size_plan: SizePlan
     cap_fills: int
     cap_fills_registered: frozenset[int]
-    #: ⛔ AMENDMENT 31 — this bounds the AUTO-PICK ALONE. The seats an evening composes are
+    #: ⛔ This bounds the AUTO-PICK ALONE. The seats an evening composes are
     #: `max_cells + len(fixed_seats)`: fixed seats are ADDITIVE while that sum fits
     #: `max_cells_per_second` at every drawable arm; when it does not, the loader REFUSES at parse
     #: time and the operator adds a seat by amending the ceiling, never by lowering this number.
     max_cells: int
-    #: ⛔ AMENDMENT 31 — `lane.fixed_seats` AS REGISTERED, in file order, expired entries
-    #: INCLUDED. ⛔ EVERY SEATING PATH MUST GO THROUGH `active_fixed_seats`, never this tuple: an
-    #: expired entry read raw still supersedes an auto-picked book, and then nobody seats it
-    #:. This field exists for the banner and for provenance.
+    #: ⛔ `lane.fixed_seats` AS REGISTERED, in file order, expired entries INCLUDED.
+    #: ⛔ EVERY SEATING PATH MUST GO THROUGH `active_fixed_seats`, never this tuple: an expired entry
+    #: read raw still supersedes an auto-picked book, and then nobody seats it. This field exists
+    #: for the banner and for provenance.
     fixed_seats: tuple[FixedSeat, ...]
-    #: ⛔ AMENDMENT 31 — the largest `total seats ÷ requote_s` this lane may compose, in
+    #: ⛔ The largest `total seats ÷ requote_s` this lane may compose, in
     #: quote-cycles per second. A rate compared against a threshold ⇒ `Decimal` from its string
     #: form. Owned here rather than in `poly_probe_night.MAX_CELLS_PER_SECOND` so the parse-time
     #: rail and the composed-line rail read ONE number.
@@ -475,12 +522,12 @@ class ProbeConfig:
     requote_s: float
     requote_arms_registered: tuple[float, ...]
     order_ttl_s: float | None
-    #: ⛔ AMENDMENT 17 — the MULTIPLIER on the burst gate's own `DEFAULT_MIN_PRINTS`, never the bar
-    #: itself; registering the product here would be the second copy the amendment exists to delete.
+    #: ⛔ The MULTIPLIER on the burst gate's own `DEFAULT_MIN_PRINTS`, never the bar itself;
+    #: registering the product here would be a second copy of the bar.
     flow_floor_gate_mult: int
     #: One of `FRACTIONAL_CLOSE_MODES` — whether the maker may PLACE sub-contract reducing orders.
     fractional_close: str
-    #: ⛔ AMENDMENT 19a — the PICK-TIME QUOTABILITY GATE, flattened out of the file's nested
+    #: ⛔ The PICK-TIME QUOTABILITY GATE, flattened out of the file's nested
     #: `lane.quotability_gate`. One of `QUOTABILITY_MODES` plus its three thresholds: ONE
     #: registration, because a gate without thresholds half-registers a screen that spends money.
     quotability_mode: str
@@ -492,7 +539,7 @@ class ProbeConfig:
     #: candidate is refused as no-flow. ⚠️ FIT ON ITS OWN MOTIVATING DATA (a single night's cells)
     #: and registered as PROVISIONAL.
     quotability_min_arrivals_per_h: int
-    #: ⛔ AMENDMENT 54 — one of `BURST_GATE_MODES`. `off` = the burst gate does not run and every
+    #: ⛔ One of `BURST_GATE_MODES`. `off` = the burst gate does not run and every
     #: probe cell seats `normal` at admit (`poly_probe_night.cell_gated` is the one consumer).
     burst_gate_mode: str
     cycle_seconds: int
@@ -506,19 +553,19 @@ class ProbeConfig:
     #: One of `LATCH_RULES` — the probe lane's adverse-latch SCOPE. See the constants.
     latch_rule: str
     latch_ban_arms_s: tuple[float, ...]
-    #: ⛔ AMENDMENT 19c — the probability that a PICKED cell is drawn into the LATCH-ONLY CONTROL
-    #: arm (`latch_arm=off`), a `Decimal` FROM ITS STRING FORM in [0, `LATCH_CONTROL_SHARE_CEILING`];
+    #: ⛔ The probability that a PICKED cell is drawn into the LATCH-ONLY CONTROL arm
+    #: (`latch_arm=off`), a `Decimal` FROM ITS STRING FORM in [0, `LATCH_CONTROL_SHARE_CEILING`];
     #: it is compared against a drawn variate that decides whether real money runs unprotected.
     #: ⛔ SHIPPED `0` = NO CONTROL CELLS EVER, and the draw is never reached — the composed maker
-    #: line is byte-identical to the pre-amendment one. Arming is an operator edit plus a per-run go.
+    #: line carries no control flag. Arming is an operator edit plus a per-run go.
     latch_control_share: Decimal
-    #: AMENDMENT 37 — registered cell-class names whose SEATED cells run with the adverse latch
+    #: Registered cell-class names whose SEATED cells run with the adverse latch
     #: NOT ARMED (`--latch-off-slugs`, tagged `latch_arm_rule=off_class` on the picks tape —
     #: NOT the randomized `control_share` tag, so the control estimate stays a random draw).
     #: Validated against the class registry by `poly_probe_night` (the regexes live there);
     #: an unknown name matches no book and WARNS — the latch stays ON, the safe direction.
     latch_off_classes: tuple[str, ...]
-    #: AMENDMENT 41 — registered cell-class names whose SEATED cells run with the GAME-CLOCK GUARD
+    #: Registered cell-class names whose SEATED cells run with the GAME-CLOCK GUARD
     #: armed (`--clock-guard-slugs`): reduce-only in the game's final stretch
     #: (`bot/poly_us/maker.py:clock_guard_active`). The derivative families (asc-/tsc-/astatc-/atc-);
     #: moneyline is deliberately absent. Validated against the class registry by
@@ -526,23 +573,23 @@ class ProbeConfig:
     clock_guard_classes: tuple[str, ...]
     admission_groups: dict[str, int]
     admission_class_refused: frozenset[str]
-    #: AMENDMENT 24 — class-name → the number of seats that class may hold PER PICK. A name here
-    #: is ADMITTED at that cap; `class_refused` membership is the contradiction (one rule per
-    #: class) and the loader refuses it. Absent = the class is not an exploration class.
-    #: ⛔ ONE KEY IS NOT A CLASS: `EXPLORE_SCORE_DISAGREEMENT` [AMENDMENT 42] caps the SHADOW
-    #: score's disagreement seat, not a sport — see that constant.
+    #: Class-name → the number of seats that class may hold PER PICK. A name here is ADMITTED at
+    #: that cap; `class_refused` membership is the contradiction (one rule per class) and the
+    #: loader refuses it. Absent = the class is not an exploration class.
+    #: ⛔ ONE KEY IS NOT A CLASS: `EXPLORE_SCORE_DISAGREEMENT` caps the SHADOW score's disagreement
+    #: seat, not a sport — see that constant.
     admission_explore: dict[str, int]
-    #: AMENDMENT 27 — the BACKFILL path's floor: a backfill candidate must show at least this many
+    #: The BACKFILL path's floor: a backfill candidate must show at least this many
     #: prints over the PICK LOOKBACK (`scripts.poly_probe_night.PICK_WINDOW_S`), never the flow
     #: floor's shorter burst-gate window. The FILTER path does not read it.
     backfill_min_prints: int
-    #: AMENDMENT 27 — classes that are ADMITTED on the filter path and never BACKFILLED.
+    #: Classes that are ADMITTED on the filter path and never BACKFILLED.
     backfill_class_exclude: frozenset[str]
     #: ⛔ THE `launch` SECTION, FLATTENED — the per-night TRIAL FLAGS' defaults, one field per
     #: `poly_probe_supervisor` flag. No `launch` block resolves these to `LAUNCH_DEFAULTS`.
     #: ⛔ DEFAULTS, not decisions: an explicit flag on the supervisor line overrides each (file < CLI).
     launch_improve_ab: bool
-    #: AMENDMENT 23 — the per-RUN requote-cadence A/B, and its two registered arms in seconds.
+    #: The per-RUN requote-cadence A/B, and its two registered arms in seconds.
     launch_requote_ab: bool
     launch_requote_arms_s: tuple[Decimal, ...]
     launch_rebate_step: bool
@@ -554,17 +601,26 @@ class ProbeConfig:
     #: ⛔ NOT a supervisor flag (it has no `LAUNCH_FLAGS` entry): `poly_probe_night.maker_argv`
     #: reads it directly to decide whether the probe line carries `--conditional-poll`.
     launch_conditional_poll: bool
+    #: Same seam: `poly_probe_night.maker_argv` emits `--audit-dephase` when true.
+    launch_audit_dephase: bool
+    #: Same seam: `poly_probe_night.maker_argv` emits `--maker-book-smoother` when true.
+    launch_book_smoother: bool
     #: Absolute path the values came from — printed, journaled, and asserted on by the wiring tests.
     path: str
     #: `"<section>.<key>"` → amendment tag. Every required key has an entry.
     provenance: dict[str, str]
+
+    #: ⛔ The size walk's REGISTERED RUNGS, ascending. Absent = an EMPTY ladder,
+    #: which is the disarmed reading: every seated size is `OFF_LADDER` and no raise is proposed.
+    #: A deployed size that is on no rung is never raised and PRINTS every interval.
+    size_ladder: tuple[int, ...] = ()
 
     def tag(self, dotted: str) -> str:
         """The amendment tag behind one key, for a banner or a refusal message."""
         return self.provenance[dotted]
 
     def active_fixed_seats(self, window_start: float) -> tuple[FixedSeat, ...]:
-        """The declared seats an evening OPENING at `window_start` may seat [AMENDMENT 31].
+        """The declared seats an evening OPENING at `window_start` may seat.
 
         ⛔ THE ONE ENTRY POINT FOR EVERY SEATING DECISION — the supersession set, the seat
         builder, the park declaration and the banner all ask this, never `fixed_seats` directly.
@@ -577,9 +633,22 @@ class ProbeConfig:
         return tuple(s for s in self.fixed_seats if not s.expired_at(window_start))
 
 
+def cells_rail_excess(n_seats: int, requote_s: float | Decimal,
+                      rail: Decimal) -> Optional[Decimal]:
+    """`n_seats / requote_s` quote-cycles/s when it exceeds `rail`, else None.
+
+    A non-positive cadence yields None: the cadence rails own it. Exact in `Decimal`, the cadence
+    read through its `str` spelling (the value the operator typed or the registry holds).
+    """
+    if requote_s <= 0:
+        return None
+    product = Decimal(n_seats) / Decimal(str(requote_s))
+    return product if product > rail else None
+
+
 def _warn(text: str) -> None:
-    """One operator-facing line on stderr [AMENDMENT 33]: a SHAPE finding the loader states and
-    loads through. Issue only — every refusal in this file is still a refusal."""
+    """One operator-facing line on stderr: a SHAPE finding the loader states and loads through.
+    Issue only — every refusal in this file is still a refusal."""
     print(f"⚠️  {text}", file=sys.stderr)
 
 
@@ -640,7 +709,7 @@ def _launch(path: str, raw: Mapping[str, Any]) -> dict[str, Any]:
                 f"({type(value).__name__}). The vocabulary is CLOSED: a value of the wrong type "
                 f"must never be coerced into arming (or disarming) a trial.")
         out[key] = value
-    # ⛔ AMENDMENT 23 — the requote arm SET is STRINGS → `Decimal` (a cadence is money-adjacent
+    # ⛔ The requote arm SET is STRINGS → `Decimal` (a cadence is money-adjacent
     # registered text, and a JSON float would arrive already rounded). ⛔ EXACTLY TWO when the
     # A/B is armed: the between-cycle harm cap is a PAIRWISE contrast, so a third arm would be
     # drawn and then never scored against anything.
@@ -679,10 +748,10 @@ def _launch(path: str, raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _clock_guard(path: str, raw: Mapping[str, Any],
                  provenance: dict[str, str]) -> tuple[str, ...]:
-    """The OPTIONAL `clock_guard` section → the guarded CLASS names [AMENDMENT 41, 2026-09-10].
+    """The OPTIONAL `clock_guard` section → the guarded CLASS names.
 
-    ⛔ ABSENT SECTION = NO GUARDED CLASS, which is the pre-amendment line and composes a
-    byte-identical maker command. ⛔ EVERYTHING PRESENT FAILS CLOSED, exactly as `latch.off_classes`
+    ⛔ ABSENT SECTION = NO GUARDED CLASS, which composes a maker command with no clock-guard flag.
+    ⛔ EVERYTHING PRESENT FAILS CLOSED, exactly as `latch.off_classes`
     does: an unknown key REFUSES, a non-string list REFUSES, and the key owes its provenance tag.
     ⛔ The names are validated against the CELL-CLASS REGISTRY by `poly_probe_night` (the regexes
     live there); an unknown name matches no book and WARNS — nothing is guarded under it.
@@ -713,7 +782,7 @@ def _provenance(path: str, name: str, section: Mapping[str, Any],
             isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in per_key.items()):
         raise ProbeConfigError(f"{path}: {name}._amendments must be an object of "
                                f"key → non-empty amendment tag, got {per_key!r}")
-    # ⛔ `_REQUIRED.get`, not `_REQUIRED[...]` [AMENDMENT 41]: `clock_guard` is an OPTIONAL SECTION
+    # ⛔ `_REQUIRED.get`, not `_REQUIRED[...]`: `clock_guard` is an OPTIONAL SECTION
     # with no required keys, and it still owes provenance for the key it does carry.
     stray = sorted(set(per_key) - set(_REQUIRED.get(name, ())) - set(_OPTIONAL.get(name, ())))
     if stray:
@@ -755,9 +824,9 @@ def _ladder(path: str, where: str, value: Any, *, default: int,
     """A REGISTERED LADDER of integer rungs, containing the default it governs. ⛔ A default outside
     its own ladder means every launch refuses its own default.
 
-    ⛔ `maximum` IS THE TYPO CEILING ON A RUNG. The ladder is the
-    operator's to widen (AMENDMENT 33 warns instead of refusing off it), so the rung itself is now
-    the only place a mistyped size can be caught before every derived rail scales with it."""
+    ⛔ `maximum` IS THE TYPO CEILING ON A RUNG. The ladder is the operator's to widen (off-ladder
+    warns instead of refusing), so the rung itself is the only place a mistyped size can be caught
+    before every derived rail scales with it."""
     if (not isinstance(value, list) or not value
             or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in value)):
         raise ProbeConfigError(f"{path}: {where} must be a non-empty list of positive integers "
@@ -777,7 +846,7 @@ def _ladder(path: str, where: str, value: Any, *, default: int,
 def _plan_value(path: str, where: str, value: Any) -> PlanValue:
     """One `lane.size_plan` value: a whole-contract SCALAR, or a non-empty LIST to draw from.
 
-    ⛔ `SIZE_CEILING` BOUNDS EVERY RUNG [AMENDMENT 33's rail, kept]: every rail on a size
+    ⛔ `SIZE_CEILING` BOUNDS EVERY RUNG: every rail on a size
     (`--max-total-contracts`, the lawful reach, the per-book cap) is DERIVED from the number and
     would scale with a fat finger instead of bounding it."""
     values = value if isinstance(value, list) else [value]
@@ -795,7 +864,7 @@ def _plan_value(path: str, where: str, value: Any) -> PlanValue:
 
 
 def _size_plan(path: str, value: Any) -> SizePlan:
-    """`lane.size_plan` [AMENDMENT 34]. ⛔ THE SUB-KEY VOCABULARY IS CLOSED — a typo (`by_class`
+    """`lane.size_plan`. ⛔ THE SUB-KEY VOCABULARY IS CLOSED — a typo (`by_class`
     spelled `class`) would silently size every book at the default."""
     if not isinstance(value, dict):
         raise ProbeConfigError(f"{path}: lane.size_plan must be an object with "
@@ -816,9 +885,14 @@ def _size_plan(path: str, value: Any) -> SizePlan:
                                    f"(name → size), got {raw!r}")
         levels[level] = {str(k): _plan_value(path, f"lane.size_plan.{level}.{k}", v)
                          for k, v in raw.items()}
+    floor = value.get("rebate_floor")
+    if floor is not None and not isinstance(floor, bool):
+        raise ProbeConfigError(f"{path}: lane.size_plan.rebate_floor must be true, false or "
+                               f"null, got {floor!r}")
     return SizePlan(default=_plan_value(path, "lane.size_plan.default", value["default"]),
                     by_class=MappingProxyType(levels["by_class"]),
-                    by_slug=MappingProxyType(levels["by_slug"]))
+                    by_slug=MappingProxyType(levels["by_slug"]),
+                    rebate_floor=bool(floor))
 
 
 def _share(path: str, where: str, value: Any) -> Decimal:
@@ -850,7 +924,7 @@ def _str_list(path: str, where: str, value: Any) -> tuple[str, ...]:
 def _control_share(path: str, value: Any) -> Decimal:
     """`latch.control_share` — a probability in [0, `LATCH_CONTROL_SHARE_CEILING`].
 
-    ⛔ A SEPARATE PARSER FROM `_share` [AMENDMENT 19c]: `_share`'s band is (0, 1], but here **0 is
+    ⛔ A SEPARATE PARSER FROM `_share`: `_share`'s band is (0, 1], but here **0 is
     the SHIPPED, DISARMED value** and the top of the band is half the slate, so reusing `_share`
     would refuse the disarmed default and admit a 100%-control night. ⛔ STRING FORM: this value
     decides whether a real-money book runs with the adverse latch off."""
@@ -878,7 +952,7 @@ def _control_share(path: str, value: Any) -> Decimal:
 def _quotability(path: str, value: Any) -> tuple[str, float, Decimal, int]:
     """`lane.quotability_gate` → `(mode, window_s, min_two_sided_share, min_arrivals_per_h)`.
 
-    ⛔ ONE KEY, FOUR VALUES, BY DESIGN [AMENDMENT 19a]: turning the screen on without stating what it
+    ⛔ ONE KEY, FOUR VALUES, BY DESIGN: turning the screen on without stating what it
     screens on, or moving a threshold while the switch is off, half-registers something that decides
     whether real money is spent on a cell. ⛔ UNKNOWN AND MISSING SUB-KEYS BOTH REFUSE."""
     if not isinstance(value, dict):
@@ -915,8 +989,8 @@ def _quotability(path: str, value: Any) -> tuple[str, float, Decimal, int]:
 
 
 def _burst_gate(path: str, lane: Mapping[str, Any]) -> str:
-    """`lane.burst_gate` → its mode. ⛔ ABSENT IS `BURST_GATE_ON` [AMENDMENT 54] — the one reading
-    under which a file written before the key behaves exactly as it did."""
+    """`lane.burst_gate` → its mode. ⛔ ABSENT IS `BURST_GATE_ON` — the one reading under which a
+    file written before the key behaves exactly as it did."""
     value = lane.get("burst_gate", BURST_GATE_ON)
     if value not in BURST_GATE_MODES:
         raise ProbeConfigError(
@@ -944,21 +1018,20 @@ def _positive_decimal(path: str, where: str, value: Any) -> Decimal:
     return out
 
 
-def _fixed_seats(path: str, value: Any) -> tuple[FixedSeat, ...]:
-    """⛔ AMENDMENT 31 — `lane.fixed_seats`, validated whole or refused whole.
+def _fixed_seats(path: str, value: Any, *, cap_fills_max: int,
+                 size_ladder: tuple[int, ...] = ()) -> tuple[FixedSeat, ...]:
+    """⛔ `lane.fixed_seats`, validated whole or refused whole.
 
-    ⛔ AMENDMENT 32 — A DECLARED SIZE IS NOT LADDER-VALIDATED. There is no
-    membership check against `lane.size_plan` (which sizes the AUTO-PICKS) nor against
-    any second registered list: the guardrails exist against ISSUES, not against the operator
-    changing config. What still bounds a declared seat is the SAFETY rails — `maker.MIN_SIZE`,
-    `--max-total-contracts` (Σ cell sizes × cap_fills), the lawful-reach gate, the cells/second
-    rail and both loss caps. A non-integral size still refuses: that is a malformed value, not a
-    choice.
+    ⛔ A DECLARED SIZE IS NOT LADDER-VALIDATED. There is no membership check against
+    `lane.size_plan` (which sizes the AUTO-PICKS) nor against any second registered list: the
+    guardrails exist against ISSUES, not against the operator changing config. What still bounds a
+    declared seat is the SAFETY rails — `maker.MIN_SIZE`, `--max-total-contracts` (Σ cell sizes ×
+    cap_fills), the lawful-reach gate, the cells/second rail and both loss caps. A non-integral
+    size still refuses: that is a malformed value, not a choice.
 
-    ⛔ AMENDMENT 33 — OPTIONAL: an ABSENT key reads as NO seats, which is the
-    disarmed state and the fail-safe direction. ⛔ AN UNKNOWN SUB-KEY STILL REFUSES [operator
-    2026-09-09, clarified: "a typo should refuse — that could be bad"]: the vocabulary is CLOSED,
-    and a key this loader ignores is a value the operator believes is registered.
+    ⛔ OPTIONAL: an ABSENT key reads as NO seats, which is the disarmed state and the fail-safe
+    direction. ⛔ AN UNKNOWN SUB-KEY STILL REFUSES: the vocabulary is CLOSED, and a key this loader
+    ignores is a value the operator believes is registered.
 
     ⛔ A MALFORMED ENTRY REFUSES THE WHOLE LIST [design doc § 2 Phase 1]: seating a partial list
     would run an evening the operator never declared, and the entries are not independent (they
@@ -1013,7 +1086,7 @@ def _fixed_seats(path: str, value: Any) -> tuple[FixedSeat, ...]:
             raise ProbeConfigError(
                 f"{path}: {where}.size {raw['size']!r} must be a whole number of contracts — a "
                 f"fractional declared size is a malformed value, not an operator choice. ⛔ The "
-                f"VALUE itself is not railed here (AMENDMENT 32): a declared seat sizes off the "
+                f"VALUE itself is not railed here: a declared seat sizes off the "
                 f"operator's number, and the safety rails (maker.MIN_SIZE, "
                 f"--max-total-contracts, the lawful reach, the loss caps) are what bound it.")
         if size > SIZE_CEILING:
@@ -1056,13 +1129,38 @@ def _fixed_seats(path: str, value: Any) -> tuple[FixedSeat, ...]:
                     f"screens that would catch one. ⛔ REFUSED HERE rather than by "
                     f"the launch shim as the maker line is composed, which is "
                     f"mid-window and costs the evening.")
+        seat_cap_fills = (_int(path, f"{where}.cap_fills", raw["cap_fills"],
+                               maximum=cap_fills_max) if "cap_fills" in raw else None)
+        experiment = raw.get("cap_fills_experiment", False)
+        if not isinstance(experiment, bool):
+            raise ProbeConfigError(f"{path}: {where}.cap_fills_experiment must be a JSON bool, "
+                                   f"got {experiment!r}")
+        reduce_only = raw.get("reduce_only", False)
+        if not isinstance(reduce_only, bool):
+            raise ProbeConfigError(f"{path}: {where}.reduce_only must be a JSON bool, "
+                                   f"got {reduce_only!r}")
+        if experiment:
+            half = size / 2
+            if seat_cap_fills is not None:
+                raise ProbeConfigError(
+                    f"{path}: {where} declares both cap_fills and cap_fills_experiment — the "
+                    f"experiment draws the cap (A = 2, B = 1). Delete one.")
+            if cap_fills_max < 2:
+                raise ProbeConfigError(
+                    f"{path}: {where}.cap_fills_experiment needs cap_fills 2 on "
+                    f"lane.cap_fills_registered (max {cap_fills_max}).")
+            if half != half.to_integral_value() or int(half) not in size_ladder:
+                raise ProbeConfigError(
+                    f"{path}: {where}.cap_fills_experiment arm A size {size}/2 = {half} is not "
+                    f"on lane.size_ladder {list(size_ladder)}.")
         out.append(FixedSeat(slug=slug, size=size, park_side=park_side,
-                             park_ticks=park_ticks, until=until))
+                             park_ticks=park_ticks, until=until, cap_fills=seat_cap_fills,
+                             cap_fills_experiment=experiment, reduce_only=reduce_only))
     return tuple(out)
 
 
 def score_seat_cap(admission: Mapping[str, Any]) -> int:
-    """How many ADDITIVE score-disagreement seats a pick may hold [AMENDMENT 42], off the RAW
+    """How many ADDITIVE score-disagreement seats a pick may hold, off the RAW
     admission section.
 
     ⛔ READ DEFENSIVELY AND EARLY: the seat rail runs BEFORE `admission.explore` is validated, so
@@ -1085,20 +1183,19 @@ def score_seat_cap(admission: Mapping[str, Any]) -> int:
 
 def _seat_rail(path: str, *, max_cells: int, n_fixed: int, arms: Sequence[float],
                ceiling: Decimal, n_score: int = 0) -> None:
-    """⛔ AMENDMENT 31 — THE REQUEST-BUDGET RAIL, CHECKED AT PARSE TIME OVER EVERY DRAWABLE ARM.
+    """⛔ THE REQUEST-BUDGET RAIL, CHECKED AT PARSE TIME OVER EVERY DRAWABLE ARM.
 
-    ⛔ FIXED SEATS ARE ADDITIVE TO `max_cells` WHILE THE SUM FITS THE RAIL:
-    `max_cells` bounds the AUTO-PICK alone, the seat count an evening can compose is
-    `max_cells + len(fixed_seats) + the score-disagreement cap` [AMENDMENT 42 added the third
-    term], and the rail term is that total ÷ the cadence. Every seat requotes at the lane cadence
-    (see `FixedSeat`).
+    ⛔ FIXED SEATS ARE ADDITIVE TO `max_cells` WHILE THE SUM FITS THE RAIL: `max_cells` bounds the
+    AUTO-PICK alone, the seat count an evening can compose is `max_cells + len(fixed_seats) + the
+    score-disagreement cap`, and the rail term is that total ÷ the cadence. Every seat requotes at
+    the lane cadence (see `FixedSeat`).
     ⛔ IT IS NOT AN UNCONDITIONAL "NEVER DISPLACES". When the sum does not fit at some drawable
     arm the LOADER REFUSES here, at parse time — the operator then adds a seat by amending the
     ceiling (or dropping the arm), never by quietly lowering `max_cells` to make room, which is
     the displacement this rule exists to prevent.
 
     ⛔ AT PARSE TIME, over the arms the evening can actually DRAW — not over every registered arm
-    (`requote_arms_registered` carries 2 s, which 12 picks already exceed today and which no
+    (`requote_arms_registered` carries 2 s, which 12 picks already exceed and which no
     evening draws). Checking here is what keeps a declared seat from losing an evening to a
     refusal in the middle of the window: the composed line's own rail refuses after the pick.
     """
@@ -1109,10 +1206,10 @@ def _seat_rail(path: str, *, max_cells: int, n_fixed: int, arms: Sequence[float]
         # unnamed exception on a bad input is a rail an operator cannot act on.
         if isinstance(arm, bool) or not isinstance(arm, (int, float, Decimal)):
             raise ProbeConfigError(f"{path}: a drawable requote arm is not a number: {arm!r}")
-        if arm <= 0:
-            continue
-        product = Decimal(max_cells + n_fixed + n_score) / Decimal(str(arm))
-        if product > ceiling:
+        # ⛔ THE SAME ARITHMETIC every launch hop runs (`cells_rail_excess`); `None` also
+        # covers a non-positive arm, which the cadence rails own.
+        product = cells_rail_excess(max_cells + n_fixed + n_score, arm, ceiling)
+        if product is not None:
             raise ProbeConfigError(
                 f"{path}: lane.max_cells {max_cells} + {n_fixed} fixed seat(s) + {n_score} "
                 f"score-disagreement seat(s) = {max_cells + n_fixed + n_score} seats at the "
@@ -1152,8 +1249,7 @@ def _money(path: str, where: str, value: Any, *, maximum: Decimal,
     except InvalidOperation as exc:
         raise ProbeConfigError(f"{path}: {where} is not a decimal number: {value!r}") from exc
     # `allow_zero` is the loss cap's alone: "0" is the maker's own OFF spelling (`--loss-cap 0`
-    # prints DISABLED) and the retired lifetime ratchet [AMENDMENT 49]. A zero anywhere else
-    # (a size, the evening cap) is a typo, not a decision.
+    # prints DISABLED). A zero anywhere else (a size, the evening cap) is a typo, not a decision.
     if out < 0 or (out == 0 and not allow_zero):
         raise ProbeConfigError(f"{path}: {where} must be "
                                f"{'non-negative' if allow_zero else 'positive'}, got {value!r}")
@@ -1163,6 +1259,27 @@ def _money(path: str, where: str, value: Any, *, maximum: Decimal,
             f"outer bound on a typo, not a policy — the registered lane cap is two orders under "
             f"it. Raising it is a code change AND an amendment, deliberately.")
     return out
+
+
+def _size_ladder(path: str, raw: Any) -> tuple[int, ...]:
+    """`lane.size_ladder` — ascending, distinct, positive ints. ⛔ NEVER SKIP A RUNG is enforced
+    by walking THIS list, so a descending or duplicated one would make "the next rung" ambiguous.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not raw:
+        raise ProbeConfigError(f"{path}: lane.size_ladder must be a non-empty list of contract "
+                               f"counts, got {raw!r}")
+    rungs = []
+    for value in raw:
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ProbeConfigError(f"{path}: lane.size_ladder entry {value!r} is not a positive "
+                                   f"int")
+        rungs.append(value)
+    if rungs != sorted(set(rungs)):
+        raise ProbeConfigError(f"{path}: lane.size_ladder {raw!r} must be ASCENDING and DISTINCT "
+                               f"— the walk takes 'the next rung' off this order.")
+    return tuple(rungs)
 
 
 def load(path: str = "") -> ProbeConfig:
@@ -1214,20 +1331,21 @@ def load(path: str = "") -> ProbeConfig:
                               f"of arms in seconds, got {arms!r}")
     requote_arms = tuple(_seconds(path, "lane.requote_arms_registered[]", a) for a in arms)
     requote_s = _seconds(path, "lane.requote_s", lane["requote_s"])
-    # ⛔ AMENDMENT 33 — REGISTRATION IS SHAPE: an unregistered default arm
-    # warns and loads. `REQUOTE_S_MIN/MAX`, the ws-grace mirror and the cells/second rail are the
-    # safety gates on this number and they are untouched.
+    # ⛔ REGISTRATION IS SHAPE: an unregistered default arm warns and loads. `REQUOTE_S_MIN/MAX`,
+    # the ws-grace mirror and the cells/second rail are the safety gates on this number.
     if requote_s not in requote_arms:
         _warn(f"lane.requote_s {requote_s:g} is not on lane.requote_arms_registered "
               f"{[f'{a:g}' for a in requote_arms]} ({path})")
 
-    # ⛔ AMENDMENT 31 — the seats, then the rail over their SUM with `max_cells`. Both at parse
+    # ⛔ The seats, then the rail over their SUM with `max_cells`. Both at parse
     # time, so a declared seat that cannot fit the request budget refuses the LAUNCH rather than
     # the composed line mid-window.
     max_cells_value = _int(path, "lane.max_cells", lane["max_cells"], maximum=MAX_CELLS_CEILING)
-    fixed_seats = _fixed_seats(path, lane.get("fixed_seats", []))
-    # ⛔ AMENDMENT 34 — ONE SURFACE PER SLUG, AND DUPLICATION IS THE REFUSAL
-    #. A `fixed_seats` entry WINS over `size_plan.by_slug`, so an entry in both is at
+    size_ladder = _size_ladder(path, lane.get("size_ladder"))
+    fixed_seats = _fixed_seats(path, lane.get("fixed_seats", []),
+                               cap_fills_max=max(cap_fills_registered), size_ladder=size_ladder)
+    # ⛔ ONE SURFACE PER SLUG, AND DUPLICATION IS THE REFUSAL. A `fixed_seats` entry WINS over
+    # `size_plan.by_slug`, so an entry in both is at
     # best a number nothing reads — and at worst the seat's `until` expires and the SAME book is
     # then auto-picked at the by_slug size with no declaration behind it. Equal values do not
     # make it safe: the expiry is exactly when the two stop agreeing about whether to seat at all.
@@ -1246,11 +1364,11 @@ def load(path: str = "") -> ProbeConfig:
             f"{path}: lane.max_cells_per_second {lane['max_cells_per_second']!r} is above the "
             f"hard ceiling {CELLS_PER_SECOND_CEILING}. That ceiling is an outer bound on a typo, "
             f"not a policy — the CF wall is ~10 req/s sustained at ~2 requests per cell-cycle.")
-    # ⛔ THE HARD CEILING IS ON THE TOTAL [AMENDMENT 31], not on the auto-pick's share of it: 16 is
-    # a bound on how many books this lane may hold at once, and a fixed seat holds one.
-    # ⛔ AND THE SCORE-DISAGREEMENT SEAT IS A THIRD TERM [AMENDMENT 42, money-path review
-    # 2026-09-10]: it is ADDITIVE to `max_cells` exactly as a declared seat is, so leaving it out
-    # of the total made the ceiling a number the evening exceeds by design.
+    # ⛔ THE HARD CEILING IS ON THE TOTAL, not on the auto-pick's share of it: it bounds how many
+    # books this lane may hold at once, and a fixed seat holds one.
+    # ⛔ AND THE SCORE-DISAGREEMENT SEAT IS A THIRD TERM: it is ADDITIVE to `max_cells` exactly as
+    # a declared seat is, so leaving it out of the total would make the ceiling a number the
+    # evening exceeds by design.
     n_score = score_seat_cap(admission)
     if max_cells_value + len(fixed_seats) + n_score > MAX_CELLS_CEILING:
         raise ProbeConfigError(
@@ -1302,8 +1420,8 @@ def load(path: str = "") -> ProbeConfig:
             f"night into the PROTECTED arm of the trial on the verdict tape. To run control "
             f"cells, set latch.control_share (0 < share <= {LATCH_CONTROL_SHARE_CEILING}) and let "
             f"the pick draw them.")
-    # ⛔ A RETIRED TAG REFUSES BY NAME, AND IS NEVER MAPPED TO THE LIVE RULE. It is
-    # a real string in this module's vocabulary and on the fills tape.
+    # ⛔ A RETIRED TAG REFUSES BY NAME, AND IS NEVER MAPPED TO THE LIVE RULE. It is a real string
+    # in this module's vocabulary and on the fills tape.
     if latch_rule in LATCH_RULES_RETIRED:
         raise ProbeConfigError(
             f"{path}: latch.rule {latch_rule!r} is RETIRED and is REFUSED as a run rule. It is a "
@@ -1353,7 +1471,7 @@ def load(path: str = "") -> ProbeConfig:
     latch_off_classes = _str_list(path, "latch.off_classes", latch.get("off_classes", []))
 
     groups, refused = admission["groups"], admission["class_refused"]
-    #: ⛔ ABSENT = `{}` = NO EXPLORATION [AMENDMENT 24], the pre-amendment policy and the safe
+    #: ⛔ ABSENT = `{}` = NO EXPLORATION, the safe
     #: reading. This is the ONE additive key; every other admission key still fails closed.
     explore = admission.get("explore", {})
     if not isinstance(groups, dict) or not all(
@@ -1367,7 +1485,7 @@ def load(path: str = "") -> ProbeConfig:
     if not isinstance(refused, list) or not all(isinstance(c, str) for c in refused):
         raise ProbeConfigError(f"{path}: admission.class_refused must be a list of class-name "
                                f"strings, got {refused!r}")
-    # AMENDMENT 24. ⛔ POSITIVE ONLY: `0` here would be a second spelling of a refusal, and two
+    # ⛔ POSITIVE ONLY: `0` here would be a second spelling of a refusal, and two
     # ways to refuse a class is how one of them stops being read.
     if not isinstance(explore, dict) or not all(
             isinstance(c, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0
@@ -1382,7 +1500,7 @@ def load(path: str = "") -> ProbeConfig:
             f"admission.class_refused — one rule per class. An exploration cap ADMITS the class, "
             f"so leaving it on the refused list states the opposite policy in the same file.")
 
-    # AMENDMENT 27 — the backfill section. ⛔ A LIST OF STRINGS, like `class_refused`: an unknown
+    # The backfill section. ⛔ A LIST OF STRINGS, like `class_refused`: an unknown
     # name here excludes nothing and never refuses the evening; the launch banner prints the list.
     backfill_exclude = backfill["class_exclude"]
     if not isinstance(backfill_exclude, list) or not all(
@@ -1392,6 +1510,7 @@ def load(path: str = "") -> ProbeConfig:
 
     return ProbeConfig(
         size_plan=size_plan,
+        size_ladder=size_ladder,
         cap_fills=cap_fills,
         cap_fills_registered=cap_fills_registered,
         max_cells=max_cells_value,
@@ -1439,6 +1558,8 @@ def load(path: str = "") -> ProbeConfig:
         launch_depth_sidecar=launch["depth_sidecar"],
         launch_gamestate_sidecar=launch["gamestate_sidecar"],
         launch_conditional_poll=launch["conditional_poll"],
+        launch_audit_dephase=launch["audit_dephase"],
+        launch_book_smoother=launch["book_smoother"],
         path=path,
         provenance=provenance,
     )

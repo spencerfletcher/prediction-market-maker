@@ -52,8 +52,8 @@ async def _venue_positions(client: PolyUSClient) -> dict[str, tuple[str, str]] |
     """Every open Poly position, or None = CANNOT VERIFY.
 
     ⛔ None and {} must never be confused: {} is "confirmed flat" and may start, None is "we do not
-    know" and must refuse — collapsing the two is how `bot/runner/reconcile.py` reported "confirmed
-    flat" for a month while we held positions. Paginates to the end, because stopping at page one
+    know" and must refuse — collapsing the two once reported "confirmed
+    flat" for a month while we held positions (rule: `bot/core/qty_parse.py`). Paginates to the end, because stopping at page one
     reproduces the same bug in a different shape.
     """
     out: dict[str, str] = {}
@@ -66,7 +66,7 @@ async def _venue_positions(client: PolyUSClient) -> dict[str, tuple[str, str]] |
             # ⛔ The continuation key below is `nextCursor`, NOT `cursor` — reading the wrong key
             # made this loop always break after page one while the docstring above claimed it
             # paginates to the end. Fail direction was OPEN: unseen positions read as absent,
-            # i.e. flat. Same key `bot/runner/reconcile.py` uses. [mm-review 2026-07-28 round 2]
+            # i.e. flat. [mm-review 2026-07-28 round 2]
             resp = await client._sdk.portfolio.positions(params)
         except Exception as exc:
             print(f"  positions read FAILED: {exc!r} — CANNOT VERIFY", flush=True)

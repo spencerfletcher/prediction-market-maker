@@ -4,7 +4,7 @@ bot/core/heartbeat.py
 Liveness that survives the process — a heartbeat file plus the deadman that reads it.
 
 WHY IT IS SHAPED THIS WAY. The death this box actually inflicts is SIGKILL (six OOM kills on
-record; `bot/kalshi/maker.py` names SIGKILL as the one death that always strands live orders).
+record; SIGKILL is the one death that always strands live orders).
 SIGKILL runs no handler, so a dying process CANNOT report its own death. The only construction
 that works is the inverse: the living process continuously asserts that it is alive, and a
 SEPARATE observer notices when the assertions stop.

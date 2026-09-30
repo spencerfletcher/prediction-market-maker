@@ -25,10 +25,11 @@ import os
 import subprocess
 import time
 from typing import Any
+from bot.core import tape_paths
 
 log = logging.getLogger(__name__)
 
-DEFAULT_PATH = os.path.join("logs", "poly_live_mm_runs.csv")
+DEFAULT_PATH = tape_paths.RUNS_CSV
 
 #: One entry of the `carries` column's JSON list. ⛔ `source` IS PROVENANCE, AND IT DECIDES
 #: WHETHER A LATER RUN MAY ANCHOR ITS BASIS REPLAY ON THIS NUMBER
@@ -70,7 +71,7 @@ HEADER = ["run_id", "started_ts", "started_iso", "mode", "slugs", "sizes", "cap_
           # ⛔ BLANK IS BLANK: every run written before this column existed records nothing here,
           # and nothing may read a blank as `off`.
           "fractional_close",
-          # ⛔ APPENDED AT THE END, DELIBERATELY [AMENDMENT 19c, 2026-09-02] — `migrate_header`
+          # ⛔ APPENDED AT THE END, DELIBERATELY [, 2026-09-02] — `migrate_header`
           # widens every existing manifest in place, and additive-at-end is the only shape it
           # accepts. The run's LATCH-ONLY CONTROL cells as a JSON list of slugs: the books on
           # which the adverse-latch ARMING was skipped while every other rail still governed
@@ -106,7 +107,7 @@ HEADER = ["run_id", "started_ts", "started_iso", "mode", "slugs", "sizes", "cap_
           # feature that was switched on, it is the NAME for the only sizing rule that existed.
           # `rebate_step_mode_of` is the one reader that applies the rule.
           "rebate_step_mode",
-          # ⛔ APPENDED AT THE END, DELIBERATELY [AMENDMENT 41, 2026-09-10] — `migrate_header`
+          # ⛔ APPENDED AT THE END, DELIBERATELY [, 2026-09-10] — `migrate_header`
           # widens every existing manifest in place, and additive-at-end is the only shape it
           # accepts. The run's GAME-CLOCK GUARD books as a JSON list of slugs: the derivative
           # seats that went REDUCE-ONLY in their game's final stretch
@@ -117,7 +118,11 @@ HEADER = ["run_id", "started_ts", "started_iso", "mode", "slugs", "sizes", "cap_
           # an unguarded one, and any read's denominator would be wrong.
           # ⛔ BLANK IS BLANK: every run written before this column, and every run with no guarded
           # books, records nothing here. Nothing may read a blank as "all books".
-          "clock_guard_slugs"]
+          "clock_guard_slugs",
+          # ⛔ APPENDED AT THE END [politics cap_fills experiment, 2026-09-24] — JSON
+          # `{slug: "A"|"B"|"control"}` for the fixed seats of a line that drew an arm (the
+          # probe child's `--cap-arm`). BLANK IS BLANK: no experiment seat on the line.
+          "cap_arm"]
 
 #: ⛔ THE COLUMN NAME HAS ONE SPELLING, for the readers that must test the ROW for its PRESENCE
 #: (`poly_probe_night.manifest_clock_guard`): absent column ≠ blank cell.

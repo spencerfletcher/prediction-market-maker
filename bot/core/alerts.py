@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -36,6 +38,72 @@ CONTENT_LIMIT = 2_000
 EMBED_DESCRIPTION_LIMIT = 4_096
 
 _CUT_MARKER = "…[cut {n} chars; full text in the maker log]"
+
+# ── delivery classes ─────────────────────────────────────────────────────────────────────────
+# CRITICAL is what the operator MUST see: a halt, a teardown/recovery escalation, unresolved
+# exposure, a loss cap, an open crash record. ROUTINE is everything else — the WARNING log
+# firehose, trade posts, digests. On 2026-09-16 the split did not exist and the consequence was
+# measured: the run's HALT notify 429'd three times and was never delivered, while the maker's own
+# WARNING handler had spent the webhook budget on ~15 k rate-limited cancel-refusal posts.
+CRITICAL = "critical"
+ROUTINE = "routine"
+
+#: The alert-health channel the opswatch webhook records under — recorded, never paged
+#: (`opswatch.ALERT_HEALTH_UNPAGED_CHANNELS`).
+OPSWATCH_HEALTH_CHANNEL = "discord-opswatch"
+
+# Total wall-clock budget for retrying ONE critical message. Bounded on purpose: past this the
+# message is declared undelivered on one operator line rather than retried forever.
+RETRY_DEADLINE_S = 120.0
+# Backoff when Discord answers 429 without a usable Retry-After.
+RETRY_FIRST_BACKOFF_S = 1.0
+RETRY_BACKOFF_CAP_S = 30.0
+# At most one COALESCED post per class key per this interval; the rest are counted and announced
+# as a suffix on the next post that goes out. This is the rate-limit budget that CRITICAL needs.
+#
+# ⛔ COALESCING IS OPT-IN (`DiscordWebhook.coalesce`), NOT "everything that is not CRITICAL".
+# It is set on the per-cycle CHATTER — the WARNING log handler and the trade poster — which is
+# where the measured 18.4 k rate-limited sends came from. It is NOT set on `_notify`, whose
+# fills/reports posts are one-per-money-event: thinning those is the silent drop
+# `tests/test_notify_channels.py` exists to forbid.
+ROUTINE_MIN_INTERVAL_S = 60.0
+
+_ROUTINE_LOCK = threading.Lock()
+_routine_last_sent: dict[str, float] = {}
+_routine_suppressed: dict[str, int] = {}
+
+
+def _routine_gate(key: str, now: float) -> tuple[bool, int]:
+    """(send this one?, how many were suppressed since the last send of `key`).
+
+    Per-class, not global: a quiet class must never be starved by a loud one, and a loud class
+    must never be able to spend the whole webhook budget.
+    """
+    with _ROUTINE_LOCK:
+        last = _routine_last_sent.get(key)
+        if last is not None and now - last < ROUTINE_MIN_INTERVAL_S:
+            _routine_suppressed[key] = _routine_suppressed.get(key, 0) + 1
+            return False, 0
+        _routine_last_sent[key] = now
+        return True, _routine_suppressed.pop(key, 0)
+
+
+def _retry_after_s(resp: Any) -> float | None:
+    """Discord's own "come back in N seconds", in seconds, from the header or the JSON body.
+
+    Header `Retry-After` is seconds; the body's `retry_after` is the float form. None when the
+    response carries neither — the caller then falls back to exponential backoff.
+    """
+    raw: Any = (getattr(resp, "headers", None) or {}).get("Retry-After")
+    if raw is None:
+        try:
+            raw = (resp.json() or {}).get("retry_after")
+        except Exception:                      # not JSON, or no .json() — fall back to backoff
+            raw = None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return None
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -111,11 +179,22 @@ class DiscordWebhook:
     """
 
     def __init__(self, url: str | None = None, content: str | None = None,
-                 timeout: int | None = None, caller: str = "unknown") -> None:
+                 timeout: int | None = None, caller: str = "unknown",
+                 alert_class: str = ROUTINE, coalesce: bool = False,
+                 health_channel: str = "discord") -> None:
         self.url = url
+        #: The alert-health ledger channel this webhook's outcomes are recorded under. The
+        #: opswatch webhook records under `OPSWATCH_HEALTH_CHANNEL`, so its failures never raise
+        #: and its successes never reset the "discord" (alerts) streak.
+        self.health_channel = health_channel
         self.content = content
         self.timeout = timeout
         self.caller = caller
+        self.alert_class = alert_class
+        self.coalesce = coalesce
+        #: How many posts of this class the coalescer dropped since the last one went out.
+        #: Announced on the wire so a thinned channel never reads as a quiet one.
+        self.suppressed = 0
         self.embeds: list[dict[str, Any]] = []
 
     def add_embed(self, embed: DiscordEmbed) -> None:
@@ -129,8 +208,11 @@ class DiscordWebhook:
     def json(self) -> dict[str, Any]:
         """The posted body, capped to Discord's limits. Under the limits it is unchanged."""
         payload: dict[str, Any] = {"attachments": []}
-        if self.content:
-            payload["content"] = _truncate(self.content, CONTENT_LIMIT)
+        content = self.content or ""
+        if self.suppressed:
+            content = f"{content}\n(+{self.suppressed} suppressed since last)".lstrip("\n")
+        if content:
+            payload["content"] = _truncate(content, CONTENT_LIMIT)
         payload["embeds"] = [self._capped(e) for e in self.embeds]
         return payload
 
@@ -163,6 +245,13 @@ def _dispatch(webhook: DiscordWebhook) -> None:
     delay, or raise into a decision path. With no loop running (a `to_thread` worker, a script, a
     test) we are already off the loop, so post inline.
     """
+    if webhook.coalesce and webhook.alert_class != CRITICAL:
+        # ⛔ The coalescer sits HERE, before the send, so a suppressed chatter post costs no
+        # request at all. A CRITICAL never passes through it even when flagged: chatter must not
+        # be able to delay, thin or starve the message the operator is waiting for.
+        send, webhook.suppressed = _routine_gate(webhook.caller, time.time())
+        if not send:
+            return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -188,20 +277,97 @@ def _execute_quietly(webhook: DiscordWebhook) -> None:
     now lands in a durable local file and a non-DEBUG log line, neither of which depends on the
     channel that just failed. See bot/core/alert_health.py.
     """
-    status, exc, body = None, None, ""
+    ok, status, retry_after = _post_once(webhook, retriable=webhook.alert_class == CRITICAL)
+    if ok or status != 429 or webhook.alert_class != CRITICAL:
+        # A routine message is never retried — retrying the firehose is what exhausted the budget
+        # in the first place. A non-429 failure is not a rate limit, and a retry would not fix it.
+        return
+    # ponytail: daemon thread per rate-limited CRITICAL, not a persistent spool. Retries must not
+    # run on the caller — `_notify` is called inline from teardown and from the maker's loop, and a
+    # 120 s stall there IS the outage. The failure is already durable in alert_failures.jsonl, so
+    # a process that exits mid-retry loses the delivery, not the evidence. Upgrade path if that is
+    # ever not enough: a spool file replayed at the next start.
+    try:
+        threading.Thread(target=_retry_critical, args=(webhook, retry_after), daemon=True,
+                         name="alert-retry").start()
+    except Exception as exc:
+        # `threading.Thread.start` raises RuntimeError once the interpreter is shutting down.
+        # `_dispatch`'s contract is that it cannot fail a decision path, so the message becomes an
+        # ordinary recorded failure instead of an exception in the caller.
+        log.error(f"🔕 could not start the alert retry thread ({exc!r}) — "
+                  f"[{webhook.caller}] left UNDELIVERED")
+        alert_health.record_delivery(webhook.health_channel, False,
+                                     f"retry thread not started: {exc!r}",
+                                     alert_class=webhook.alert_class)
+
+
+def _post_once(webhook: DiscordWebhook, *,
+               retriable: bool) -> tuple[bool, int | None, float | None]:
+    """One attempt: post, record the outcome, return (delivered?, status, Retry-After seconds).
+
+    `retriable` says a 429 from THIS attempt will be retried, so such an attempt counts toward
+    `attempts_failed` only: a single throttled CRITICAL must not be able to walk the channel's
+    failure STREAK past `ALARM_STREAK` and report a healthy webhook as DEAD. Every other outcome
+    is the message's final one and updates the streak and the totals exactly once.
+    """
+    status, exc, body, retry_after = None, None, "", None
     try:
         resp = webhook.execute()
         status = getattr(resp, "status_code", None)
         body = str(getattr(resp, "text", "") or "")
+        if status == 429:
+            retry_after = _retry_after_s(resp)
     except Exception as e:
         exc = e
     ok, detail = alert_health.classify_delivery(status, exc)
-    alert_health.record_delivery("discord", ok, detail)
+    alert_health.record_delivery(webhook.health_channel, ok, detail,
+                                 alert_class=webhook.alert_class,
+                                 final=not (retriable and status == 429))
     if not ok:
         # ⛔ The BODY, not just the status. A 400 without its body is what made the 2026-09-15
         # 19:56Z outage undiagnosable: Discord names the rejected field only in the response.
-        alert_health.record_failure("discord", status, body, webhook.message_text(),
+        alert_health.record_failure(webhook.health_channel, status, body, webhook.message_text(),
                                     webhook.caller)
+    return ok, status, retry_after
+
+
+def _retry_critical(webhook: DiscordWebhook, retry_after: float | None,
+                    *, sleep: Any = None, clock: Any = None) -> None:
+    """Re-post a rate-limited CRITICAL message until it lands or `RETRY_DEADLINE_S` is spent.
+
+    Honours Discord's Retry-After when it gives one, exponential backoff (capped) when it does
+    not. Runs on its own thread: it may sleep for the whole budget and must never raise.
+    """
+    # Resolved at CALL time, not bound as a default: a test (and the thread it joins) must be
+    # able to redirect the clock it will actually use.
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    deadline = clock() + RETRY_DEADLINE_S
+    backoff = RETRY_FIRST_BACKOFF_S
+    try:
+        while True:
+            # ⛔ A SERVER-SUPPLIED Retry-After IS OBEYED AS GIVEN, clamped only by the deadline.
+            # `RETRY_BACKOFF_CAP_S` caps OUR guess, never Discord's instruction: posting again
+            # before the window the venue named is what earns the next 429.
+            wait = retry_after if retry_after is not None else backoff
+            backoff = min(backoff * 2, RETRY_BACKOFF_CAP_S)
+            if clock() + wait > deadline:
+                # One operator line, issue only, id on the line (the caller is the id we have).
+                log.critical(f"🔕 CRITICAL ALERT UNDELIVERED [{webhook.caller}]: "
+                             f"rate limited for {RETRY_DEADLINE_S:.0f}s — "
+                             f"{webhook.message_text()[:200]}")
+                # The message's ONE streak/total increment, now that it has finally failed.
+                alert_health.record_delivery(
+                    webhook.health_channel, False,
+                    f"HTTP 429 rate limited — undelivered after {RETRY_DEADLINE_S:.0f}s",
+                    alert_class=webhook.alert_class, final=True)
+                return
+            sleep(wait)
+            ok, status, retry_after = _post_once(webhook, retriable=True)
+            if ok or status != 429:
+                return
+    except Exception as exc:                   # a retry thread must never be able to raise
+        log.error(f"alert retry thread died ({exc!r}) — delivery unobserved")
 
 
 def _send_pushover(title: str, message: str, priority: int = 0) -> None:
@@ -262,6 +428,7 @@ def send_reconcile_alert(msg: str) -> None:
                 content="@everyone" if not config.DRY_RUN else "",
                 timeout=_DISCORD_TIMEOUT_S,
                 caller="send_reconcile_alert",
+                alert_class=CRITICAL,
             )
             embed = DiscordEmbed(title="🚨 POSITION RECONCILIATION",
                                  description=msg, color="ff0000")

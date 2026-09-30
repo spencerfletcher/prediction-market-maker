@@ -5,67 +5,47 @@ exercises it and goes red when the mechanism is removed. No dates, no run identi
 
 ## Added
 
-- **Shared venue request budget** (`bot/core/venue_budget.py`) — one locked token-bucket file per
-  source address, shared across processes; priority classes (maker > operator tools >
-  collectors); a limiter response sets a ban flag every acquirer refuses on; collectors refuse to
-  draw beside a live maker heartbeat; a corrupt file refuses until repaired. Wired inside the
-  venue client so every REST request passes it. **[IMPLEMENTED]** (bucket, priority and ban rules
-  **[TESTED]**)
-- **Venue-health backoff latch** (`bot/core/venue_backoff.py`) — durable, advisory, opt-in on the
-  read side, fail-open; severity ordering, monotone deadline, expiry-only release; the money path
-  never consults it. **[IMPLEMENTED] [TESTED]**
-- **Teardown certification** (`bot/core/teardown_cert.py`) — append-only row per teardown from the
-  venue-reading verdict; absence is not certification; cannot-verify records *not certified*.
-  **[IMPLEMENTED]**
-- **Run manifest** (`bot/core/run_manifest.py`) — append-only row per run start carrying the
-  resolved configuration; per-book specs as one JSON column; read by header name.
-  **[IMPLEMENTED] [TESTED]**
-- **Post-hoc reconcile and post-exit recovery** (withheld with the launch tooling) — a fresh
-  venue read against durable belief that appends a certification row only on an exact match;
-  closes an uncertified crash record with the ledger intact only on a second empty strict listing;
-  a bounded recovery owner for resting orders after an unverified sweep that sends nothing under a
-  ban, never places, and pages once at the bound. **[OBSERVED]**
-- **Alert delivery records** (`bot/core/alert_health.py`; failure log in `bot/core/alerts.py`) —
-  delivery classified from the webhook status, written to a local durable ledger, never through
-  the channel being judged; the recorder cannot raise. **[IMPLEMENTED] [TESTED]**
-- **Registry loader** (`bot/core/probe_config.py`) — runtime knobs resolved from one file, failing
-  closed at the point of use; the file supplies argparse defaults, a flag overrides, the banner
-  names the source; arming flags stay CLI-only. Ships with `config/probe.example.json`, the
-  file's shape with placeholder values only. **[IMPLEMENTED]**
-- **Flatten orders with their own venue-side deadline**, independent of the lane's quote TTL, so
-  a teardown under a ban leaves nothing resting indefinitely without a request from us.
-  **[IMPLEMENTED]**
+- **Maker primitive and schema extraction** — pure modules beside the engine:
+  `bot/poly_us/accounting.py` (average-cost fill accounting, marks, maker-rebate arithmetic, exact
+  `Decimal`), `bot/poly_us/quote_policy.py` (join-or-improve pricing, size parsing and refusal,
+  cap and side policy) and `bot/poly_us/maker_schema.py` (tape schemas, records,
+  default tape paths). One owner per fact: analytics and tests import these instead of the live
+  engine. **[IMPLEMENTED]**
+- **Canonical repo-anchored tape defaults** (`bot/core/tape_paths.py`) — every maker tape path
+  spelled once, anchored to the repository root rather than the working directory, and resolved
+  at call time so a sandbox can redirect it. **[IMPLEMENTED]**
+- **Legacy shared-state refusal** (`bot/core/maker_state.py`) — the retired single shared state
+  file is not migrated to the per-venue ledgers; its presence at start refuses the start and
+  prints the remedy. **[IMPLEMENTED]**
+- **Import-boundary pin** (`tests/test_import_boundaries.py`) — nothing under `bot/` imports
+  `scripts.*`, at module level or inside a function. **[IMPLEMENTED] [TESTED]**
+- **Request tape** (`bot/core/request_tape.py`, rotation from `bot/core/spread_tape.py`) — one row
+  per HTTP send to the venue gateway, from the budget funnel and the HTTP transport, correlated by
+  a context variable; pure observability, a write failure never fails a request; size-capped
+  rotation. **[IMPLEMENTED]**
+- **Route-scoped ban latch** (`bot/core/venue_budget.py`) — a repeat or venue-timed limiter hit
+  arms a shared latch for the sending route; every non-maker send on the route checks it before
+  acquiring and again at dispatch; a paced ramp follows a lifted ban. **[IMPLEMENTED]**
 
 ## Changed
 
-- **Per-lane durable state** (`bot/core/maker_state.py`) — one per-venue file holds several
-  concurrent lanes; each store binds to one lane, re-reads under an exclusive lock and replaces
-  only its own subtree; a malformed lanes document is refused, never read as fewer lanes; a loss
-  ledger on a session axis and a lifetime account axis. **[IMPLEMENTED]**
-- **Teardown cancel set** — the maker's own pass cancels resting and venue-contradicted parked
-  orders by id, not already-acknowledged cancels; a ban verdict ends the phase without retry and
-  leaves the record open with the reason. **[IMPLEMENTED]**
-- **WS book source for the maker's cycle** — the maintained cache serves the per-cycle read under
-  content-freshness rails with a periodic fresh REST re-verify as the hard bound; a new tape
-  column records which source served each quote. **[IMPLEMENTED]**
-- **Kalshi maker on exact `Decimal`** (`bot/kalshi/maker.py`) — money fields parsed from the venue's
-  string form; the tick is a `Decimal` constant; the last float money path in the tree is gone.
-  **[IMPLEMENTED] [TESTED]**
-- **Belief recovery from the venue's trade ledger** — when the order store disowns an order, the
-  maker walks the trade ledger to heal belief and marks recovered fills on the tape.
-  **[IMPLEMENTED]**
-- **Launch refuses over an open unresolved-exposure row** until it is accepted or declared.
-  The launch shim is withheld; the row and its reader are in the tree. **[OBSERVED]**
+- **`bot/poly_us/maker.py` is the engine only** — the async cycle, feed ladder, teardown and
+  recovery seams. The moved names are re-exported for compatibility; new consumers import the
+  owning module. **[IMPLEMENTED]**
+- **The Polymarket US client's HTTP transport records each send** to the request tape (status,
+  send and response instants, connection setup); it decides nothing. **[IMPLEMENTED]**
 
 ## Removed
 
-- The cross-venue arbitrage runner and its detector are no longer in the tree; the predecessor
-  project remains its own repository. **[IMPLEMENTED]**
+- The dormant Kalshi maker stack — the engine, its launcher, its queue tracker and trade feed —
+  and the position-reconciliation module, with their tests. The Kalshi venue client, book feed,
+  fees and scanner remain with their tests. **[IMPLEMENTED]**
 
 ## Test harness
 
 - Parallel workers via `pytest-xdist` (a hard dependency; see `pytest.ini`). **[IMPLEMENTED]**
-- The public conftest sandboxes every operational-rail path and the working directory per test;
-  the private suite's log-directory write guard is not exported. **[IMPLEMENTED]**
-- Test count: `878` (test functions found by AST at export; the pytest run collects more
+- The public conftest redirects every operational-rail default per test; those defaults are
+  absolute paths under the repository root, so changing the working directory alone would not
+  sandbox them. The private suite's log-directory write guard is not exported. **[IMPLEMENTED]**
+- Test count: `654` (test functions found by AST at export; the pytest run collects more
   through parametrize).

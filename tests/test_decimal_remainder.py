@@ -1,17 +1,17 @@
 """Pins the correctness remainder after Phase 3b-lite: the surviving complements in the CLIENTS
-(one of which prices a real order) and reconcile's compare-to-zero on a venue position.
+(one of which prices a real order) and qty_parse's compare-to-zero on a venue position.
 
 Neither is plain type purity:
   • `_v2_order_params` complements a NO order's price — that number is SENT to Kalshi.
-  • `reconcile` escalates a truthy position through `add_stranded`, a GLOBAL PAUSE requiring a
-    manual resume. Dust there halts the bot; it is the same class as the crossed-book bug, and the
-    2026-07-19 live run returned fractional position_fp values, so the input is demonstrably dirty.
+  • `_is_real_position` gates a venue position as real; dust read as a holding is the same class
+    as the crossed-book bug, and the 2026-07-19 live run returned fractional position_fp values,
+    so the input is demonstrably dirty.
 """
 import pytest
 
 from bot.core.money import complement
 from bot.kalshi.client import _v2_order_params
-from bot.core.reconcile import _is_real_position
+from bot.core.qty_parse import _first_qty, _is_real_position
 
 
 # ── the NO-order wire price ──────────────────────────────────────────────────────────────
@@ -62,3 +62,12 @@ def test_non_finite_position_fails_toward_alerting():
     uninterpretable holding must surface as a divergence, not vanish (and must not raise)."""
     assert _is_real_position(float("nan")) is True
     assert _is_real_position(float("inf")) is True
+
+
+def test_first_qty_prefers_the_exact_decimal_field_and_falls_back():
+    """[box probe 2026-08-06 / joint review N6] netPositionDecimal is the exact holding; the
+    rounded netPosition stays as fallback. Divergent pin so the prepend is not a no-op."""
+    assert _first_qty({"netPosition": "11", "netPositionDecimal": "10.6000"},
+                      "netPositionDecimal", "netPosition", "qtyAvailable") == 10.6
+    assert _first_qty({"netPosition": "11"},
+                      "netPositionDecimal", "netPosition", "qtyAvailable") == 11.0

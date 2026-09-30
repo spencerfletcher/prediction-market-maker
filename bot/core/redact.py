@@ -11,7 +11,7 @@ Three things made it worse than a stray log line:
   · `logs/` is deliberately git-TRACKED, so one `git add -A` writes a permanent copy into history;
   · `bot/core/logger.py` attaches a Discord handler at WARNING to every logger, and the DRY posture
     does NOT suppress it (`DISCORD_NOTIFY_DRY_RUN` is true), so a single 429 posts it off-box;
-  · the same `{exc!r}` pattern is live in `reconcile.py` (runs every 60s) and on the fire path.
+  · the same `{exc!r}` pattern is live on the fire path.
 
 `__str__` does not carry the headers. `safe_exc` therefore keeps what a reader actually needs — the
 exception TYPE and its message — and drops the args payload that carries the credential. The regex is

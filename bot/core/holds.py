@@ -95,17 +95,10 @@ MAX_HOLD_S = 24 * 60 * 60.0
 #: script-name-derived hold would hold both or neither.
 UNIT_ENV = "PMB_UNIT"
 
-#: ⛔ A LOAD-BEARING STRING, NOT A COSMETIC ONE — `<deploy unit>` greps for it.
-#: That wrapper writes its `start (avail …)` marker BEFORE launching the pass, and its CF-1015
-#: evidence window is bounded (backwards, via `tac`) at the newest such marker. A held pass would
-#: therefore drop a marker that HIDES the previous pass's 1015 blob, and the next real pass would
-#: walk ~12,000 origin reads into a possibly-live Cloudflare ban beside a maker — every request
-#: during a ban extends it. The wrapper's `awk` recognises this token and skips past a held pass's
-#: marker instead of terminating the window there. Change this string and you must change
-#: `<deploy unit>` in the same commit; `tests/test_holds.py` pins the pair.
+#: The token every held-pass line ends with, so a journal grep finds skipped passes.
 SKIPPED_MARKER = "pass skipped, no budget spent"
 
-#: The unit whose hold has a LAUNCH consequence: `<unit>` feeds `poly_event_risk` gate 7,
+#: The unit whose hold has a LAUNCH consequence: `<unit>` (canonical `logs/flow_map/screen_*` since 2026-09-24; was `<unit>`) feeds `poly_event_risk` gate 7,
 #: which fails closed on a stale flow map (measured 2026-08-28: a 2.50h realized VOLATILE lookback
 #: against a 3.0h floor closed the evening). Holding it longer than this earns a printed warning —
 #: the shed-EV amendment in the private design notes in one line.
@@ -172,16 +165,29 @@ def read_hold(unit: str, *, now: Optional[float] = None,
     return None if rec.until <= ts else rec
 
 
-def is_held(unit: str, now: Optional[float] = None, *, directory: Optional[str] = None) -> bool:
-    """True iff an active hold exists. The one-line read-side check."""
-    return read_hold(unit, now=now, directory=directory) is not None
+def peek_record(unit: str, *, directory: Optional[str] = None) -> Optional[Hold]:
+    """The stored record REGARDLESS of expiry, or None when there is nothing usable.
+
+    ⛔ ADDITIVE, AND NOT A SECOND READ PATH. `read_hold` stays THE supported check and its
+    semantics are unchanged for every caller: the expiry rule is not optional at a pass-entry
+    call site. This exists for a STANDING producer that must tell an EXPIRED file (a normal
+    release — nothing deletes a hold file, it simply stops being true) from an UNREADABLE one (a
+    latch, and a loud line). Collapsed into one None by `read_hold`, those two are the same
+    answer, and a service polling every few seconds would warn about corruption forever over
+    every hold it ever honoured.
+    ⛔ THE EXPIRY RULE IS NOT OPTIONAL AT A PASS-ENTRY CALL SITE — that is why the record read is
+    otherwise private, and a caller of THIS function owns applying it. If you are not
+    distinguishing expired from unreadable, you want `read_hold`.
+    """
+    return _read_record(unit, directory=directory)
 
 
 def _read_record(unit: str, *, directory: Optional[str] = None) -> Optional[Hold]:
     """The stored record REGARDLESS of expiry, or None when there is nothing usable.
 
-    Private because the expiry rule must not be optional at any call site outside this module —
-    `read_hold` is the only supported read.
+    The read itself. `read_hold` is the only supported CHECK; `peek_record` is the one exported
+    way to see an unexpired-or-expired record, and its docstring carries the rule that comes
+    with it.
     """
     path = hold_path(unit, directory)
     try:
